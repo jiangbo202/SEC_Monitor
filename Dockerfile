@@ -5,7 +5,7 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.25 AS backend
+FROM golang:1.26.12 AS backend
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
