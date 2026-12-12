@@ -42,6 +42,7 @@ type DownloadResult struct {
 	ContentType  string
 	Size         int64
 	NotModified  bool
+	file         *os.File
 }
 
 // DownloadHTTPStatusError retains a safe, machine-readable HTTP status for
@@ -80,17 +81,23 @@ type cachePathLock struct {
 }
 
 func (d *Downloader) Download(ctx context.Context, sourceURL, cacheKey string, prior *CacheMetadata) (DownloadResult, error) {
-	return d.download(ctx, sourceURL, cacheKey, prior, 0)
+	return d.download(ctx, sourceURL, cacheKey, prior, 0, false)
 }
 
 // DownloadWithCacheTTL reuses an existing cache file while it is fresh. A
 // negative ttl means the cached resource is immutable and can be reused
 // indefinitely. This is appropriate for accession-specific SEC documents.
 func (d *Downloader) DownloadWithCacheTTL(ctx context.Context, sourceURL, cacheKey string, prior *CacheMetadata, ttl time.Duration) (DownloadResult, error) {
-	return d.download(ctx, sourceURL, cacheKey, prior, ttl)
+	return d.download(ctx, sourceURL, cacheKey, prior, ttl, false)
 }
 
-func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, prior *CacheMetadata, cacheTTL time.Duration) (DownloadResult, error) {
+// openVersionedDownload pins a version until the caller closes its file.
+// The open descriptor remains readable even when cache cleanup unlinks it.
+func (d *Downloader) openVersionedDownload(ctx context.Context, sourceURL, cacheKey string, ttl time.Duration) (DownloadResult, error) {
+	return d.download(ctx, sourceURL, cacheKey, nil, ttl, true)
+}
+
+func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, prior *CacheMetadata, cacheTTL time.Duration, versioned bool) (DownloadResult, error) {
 	if d.MaxBytes <= 0 {
 		return DownloadResult{}, fmt.Errorf("download maximum bytes must be positive")
 	}
@@ -104,6 +111,19 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("resolve download cache path: %w", err)
 	}
+	if versioned {
+		identity := sha256.Sum256([]byte(cacheKey + "\x00" + sourceURL))
+		cachePath = filepath.Join(filepath.Dir(cachePath), fmt.Sprintf("sec-bulk-%x-", identity))
+	}
+	cachedDownload := func(ttl time.Duration) (DownloadResult, bool) {
+		if versioned {
+			return d.cachedVersionedDownload(ctx, cachePath, sourceURL, cacheKey, ttl)
+		}
+		if ttl != 0 {
+			return d.freshCachedDownloadResult(ctx, cachePath, sourceURL, cacheKey, ttl)
+		}
+		return d.cachedDownloadResult(ctx, cachePath, sourceURL, cacheKey, false)
+	}
 	// This prevents in-process writers from racing for one cache path. A
 	// cross-process lock is deferred until discovery has a worker process.
 	unlock, err := d.lockCachePath(ctx, cachePath)
@@ -112,8 +132,11 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 	}
 	defer unlock()
 	if cacheTTL != 0 {
-		if cached, ok := d.freshCachedDownloadResult(cachePath, sourceURL, cacheKey, cacheTTL); ok {
+		if cached, ok := cachedDownload(cacheTTL); ok {
 			return cached, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return DownloadResult{}, err
 		}
 	}
 
@@ -145,7 +168,10 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		if cached, ok := d.cachedDownloadResult(cachePath, sourceURL, cacheKey); ok {
+		if err := ctx.Err(); err != nil {
+			return DownloadResult{}, err
+		}
+		if cached, ok := cachedDownload(0); ok {
 			return cached, nil
 		}
 		return DownloadResult{}, newDownloadRequestError(req.URL.Hostname(), err)
@@ -176,12 +202,12 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 		return DownloadResult{}, fmt.Errorf("create temporary download file: %w", err)
 	}
 	tempPath := temp.Name()
-	keepTemp := false
+	retainFile := false
 	defer func() {
-		_ = temp.Close()
-		if !keepTemp {
-			_ = os.Remove(tempPath)
+		if !retainFile {
+			_ = temp.Close()
 		}
+		_ = os.Remove(tempPath)
 	}()
 
 	hash := sha256.New()
@@ -190,9 +216,15 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 		body = &readIdleTimeoutReader{body: resp.Body, timeout: d.ReadIdleTimeout}
 	}
 	written, exceeded, err := copyWithHardLimit(io.MultiWriter(temp, hash), body, d.MaxBytes)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return DownloadResult{}, ctxErr
+	}
 	if err != nil {
-		if cached, ok := d.cachedDownloadResult(cachePath, sourceURL, cacheKey); ok {
+		if cached, ok := cachedDownload(0); ok {
 			return cached, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return DownloadResult{}, ctxErr
 		}
 		return DownloadResult{}, fmt.Errorf("stream download from host %q: %w", req.URL.Host, err)
 	}
@@ -202,14 +234,16 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 	if err := temp.Sync(); err != nil {
 		return DownloadResult{}, fmt.Errorf("sync temporary download file: %w", err)
 	}
-	if err := temp.Close(); err != nil {
+	digest := hex.EncodeToString(hash.Sum(nil))
+	if versioned {
+		cachePath += digest
+	} else if err := temp.Close(); err != nil {
 		return DownloadResult{}, fmt.Errorf("close temporary download file: %w", err)
 	}
 
 	if err := os.Rename(tempPath, cachePath); err != nil {
 		return DownloadResult{}, fmt.Errorf("replace cached download: %w", err)
 	}
-	keepTemp = true
 	if err := syncDirectory(filepath.Dir(cachePath)); err != nil {
 		return DownloadResult{}, fmt.Errorf("sync download cache directory: %w", err)
 	}
@@ -218,20 +252,63 @@ func (d *Downloader) download(ctx context.Context, sourceURL, cacheKey string, p
 	if resp.Request != nil && resp.Request.URL != nil {
 		finalURL = resp.Request.URL.String()
 	}
-	return DownloadResult{
+	result := DownloadResult{
 		Path:         cachePath,
 		SourceURL:    sourceURL,
 		CacheKey:     cacheKey,
 		FinalURL:     finalURL,
 		ETag:         resp.Header.Get("ETag"),
 		LastModified: resp.Header.Get("Last-Modified"),
-		SHA256:       hex.EncodeToString(hash.Sum(nil)),
+		SHA256:       digest,
 		ContentType:  resp.Header.Get("Content-Type"),
 		Size:         written,
-	}, nil
+	}
+	if versioned {
+		result.file = temp
+		retainFile = true
+	}
+	return result, nil
 }
 
-func (d *Downloader) freshCachedDownloadResult(cachePath, sourceURL, cacheKey string, ttl time.Duration) (DownloadResult, bool) {
+func (d *Downloader) cachedVersionedDownload(ctx context.Context, pathPrefix, sourceURL, cacheKey string, ttl time.Duration) (DownloadResult, bool) {
+	dir, prefix := filepath.Dir(pathPrefix), filepath.Base(pathPrefix)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return DownloadResult{}, false
+	}
+	var newest string
+	var newestAt time.Time
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return DownloadResult{}, false
+		}
+		digest, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok || len(digest) != sha256.Size*2 || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || ttl > 0 && time.Since(info.ModTime()) > ttl {
+			continue
+		}
+		if newest == "" || info.ModTime().After(newestAt) {
+			newest, newestAt = entry.Name(), info.ModTime()
+		}
+	}
+	if newest == "" {
+		return DownloadResult{}, false
+	}
+	result, ok := d.cachedDownloadResult(ctx, filepath.Join(dir, newest), sourceURL, cacheKey, true)
+	if ok && result.SHA256 != strings.TrimPrefix(newest, prefix) {
+		_ = result.file.Close()
+		return DownloadResult{}, false
+	}
+	return result, ok
+}
+
+func (d *Downloader) freshCachedDownloadResult(ctx context.Context, cachePath, sourceURL, cacheKey string, ttl time.Duration) (DownloadResult, bool) {
 	info, err := os.Stat(cachePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return DownloadResult{}, false
@@ -239,7 +316,7 @@ func (d *Downloader) freshCachedDownloadResult(cachePath, sourceURL, cacheKey st
 	if ttl > 0 && time.Since(info.ModTime()) > ttl {
 		return DownloadResult{}, false
 	}
-	return d.cachedDownloadResult(cachePath, sourceURL, cacheKey)
+	return d.cachedDownloadResult(ctx, cachePath, sourceURL, cacheKey, false)
 }
 
 // readIdleTimeoutReader enforces an inactivity timeout without imposing a
@@ -267,21 +344,31 @@ func (r *readIdleTimeoutReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (d *Downloader) cachedDownloadResult(cachePath, sourceURL, cacheKey string) (DownloadResult, bool) {
+func (d *Downloader) cachedDownloadResult(ctx context.Context, cachePath, sourceURL, cacheKey string, retain bool) (DownloadResult, bool) {
+	before, err := os.Lstat(cachePath)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > d.MaxBytes {
+		return DownloadResult{}, false
+	}
 	f, err := os.Open(cachePath)
 	if err != nil {
 		return DownloadResult{}, false
 	}
-	defer f.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = f.Close()
+		}
+	}()
 	info, err := f.Stat()
-	if err != nil || info.IsDir() {
+	if err != nil || !os.SameFile(before, info) || !info.Mode().IsRegular() || info.Size() > d.MaxBytes {
 		return DownloadResult{}, false
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
+	size, exceeded, err := copyWithHardLimit(hash, contextReader{ctx: ctx, reader: f}, d.MaxBytes)
+	if err != nil || exceeded || size != info.Size() || ctx.Err() != nil {
 		return DownloadResult{}, false
 	}
-	return DownloadResult{
+	result := DownloadResult{
 		Path:        cachePath,
 		SourceURL:   sourceURL,
 		CacheKey:    cacheKey,
@@ -289,7 +376,24 @@ func (d *Downloader) cachedDownloadResult(cachePath, sourceURL, cacheKey string)
 		SHA256:      hex.EncodeToString(hash.Sum(nil)),
 		Size:        info.Size(),
 		NotModified: true,
-	}, true
+	}
+	if retain {
+		keepOpen = true
+		result.file = f
+	}
+	return result, true
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }
 
 func (d *Downloader) lockCachePath(ctx context.Context, cachePath string) (func(), error) {
@@ -488,49 +592,52 @@ func safeCacheKey(key string) bool {
 // OpenSafeZIP opens a ZIP archive and validates its declared entries before
 // returning it. The caller owns the returned ReadCloser and must close it.
 func OpenSafeZIP(filename string, maxEntries int, maxUncompressedBytes int64) (*zip.ReadCloser, error) {
-	if maxEntries <= 0 {
-		return nil, fmt.Errorf("ZIP maximum entries must be positive")
-	}
-	if maxUncompressedBytes <= 0 {
-		return nil, fmt.Errorf("ZIP maximum uncompressed bytes must be positive")
-	}
-
 	zr, err := zip.OpenReader(filename)
 	if err != nil {
 		return nil, fmt.Errorf("open ZIP archive: %w", err)
 	}
-	valid := false
-	defer func() {
-		if !valid {
-			_ = zr.Close()
-		}
-	}()
+	if err := validateSafeZIP(context.Background(), &zr.Reader, maxEntries, maxUncompressedBytes); err != nil {
+		_ = zr.Close()
+		return nil, err
+	}
+	return zr, nil
+}
+
+func validateSafeZIP(ctx context.Context, zr *zip.Reader, maxEntries int, maxUncompressedBytes int64) error {
+	if maxEntries <= 0 {
+		return fmt.Errorf("ZIP maximum entries must be positive")
+	}
+	if maxUncompressedBytes <= 0 {
+		return fmt.Errorf("ZIP maximum uncompressed bytes must be positive")
+	}
 
 	if len(zr.File) > maxEntries {
-		return nil, fmt.Errorf("ZIP archive contains %d entries, maximum is %d", len(zr.File), maxEntries)
+		return fmt.Errorf("ZIP archive contains %d entries, maximum is %d", len(zr.File), maxEntries)
 	}
 	limit := uint64(maxUncompressedBytes)
 	var total uint64
 	for _, file := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !safeZIPName(file.Name) {
-			return nil, fmt.Errorf("ZIP archive contains unsafe entry name %q", file.Name)
+			return fmt.Errorf("ZIP archive contains unsafe entry name %q", file.Name)
 		}
 		mode := file.Mode()
 		if !mode.IsRegular() && !mode.IsDir() {
-			return nil, fmt.Errorf("ZIP archive contains unsupported entry mode for %q", file.Name)
+			return fmt.Errorf("ZIP archive contains unsupported entry mode for %q", file.Name)
 		}
 		size := file.UncompressedSize64
 		if size > limit {
-			return nil, fmt.Errorf("ZIP entry %q exceeds uncompressed size limit", file.Name)
+			return fmt.Errorf("ZIP entry %q exceeds uncompressed size limit", file.Name)
 		}
 		if total > limit-size {
-			return nil, fmt.Errorf("ZIP archive exceeds aggregate uncompressed size limit")
+			return fmt.Errorf("ZIP archive exceeds aggregate uncompressed size limit")
 		}
 		total += size
 	}
 
-	valid = true
-	return zr, nil
+	return nil
 }
 
 func safeZIPName(name string) bool {

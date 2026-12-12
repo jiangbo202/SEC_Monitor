@@ -19,11 +19,7 @@ func (h *AppHandler) ListInAppNotifications(c *gin.Context) {
 		UnreadOnly: strings.EqualFold(c.Query("unread_only"), "true") || c.Query("unread_only") == "1",
 		Page:       page, PageSize: pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetInAppNotificationUnreadCount(c *gin.Context) {

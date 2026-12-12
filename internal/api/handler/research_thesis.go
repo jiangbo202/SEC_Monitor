@@ -12,27 +12,15 @@ func (h *AppHandler) thesisService() *service.ResearchThesisService {
 }
 func (h *AppHandler) GetResearchThesis(c *gin.Context) {
 	out, err := h.thesisService().Get(c.Request.Context(), c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, out)
+	respond(c, out, err)
 }
 func (h *AppHandler) ListDueResearchTheses(c *gin.Context) {
 	out, err := h.thesisService().Due(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, out)
+	respond(c, out, err)
 }
 func (h *AppHandler) ListThesisSources(c *gin.Context) {
 	out, err := h.thesisService().Sources(c.Request.Context(), c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, out)
+	respond(c, out, err)
 }
 func (h *AppHandler) SaveResearchThesis(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
@@ -46,9 +34,5 @@ func (h *AppHandler) SaveResearchThesis(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"code": "version_conflict", "message": err.Error()})
 		return
 	}
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, out)
+	respond(c, out, err)
 }

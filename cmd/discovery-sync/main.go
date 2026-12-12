@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"sec_monitor/internal/config"
 	"sec_monitor/internal/database"
@@ -33,7 +35,9 @@ type syncDependencies struct {
 }
 
 func main() {
-	if err := run(context.Background(), config.Load(), log.Writer(), syncDependencies{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, config.Load(), log.Writer(), syncDependencies{
 		openMainDatabase:      database.Open,
 		migrateMainDB:         database.Migrate,
 		openDiscoveryDatabase: discovery.OpenDatabase,

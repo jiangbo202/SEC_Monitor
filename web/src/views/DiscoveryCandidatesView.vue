@@ -7,7 +7,7 @@
       </div>
       <el-space wrap size="small" class="candidate-page-actions">
         <el-button size="small" @click="openEligibilityCheck">检查资格</el-button>
-        <el-button size="small" :loading="workflowLoading" type="primary" plain @click="runWorkflow">刷新候选</el-button>
+        <el-button size="small" :loading="workflowLoading" :disabled="discoverySyncRun?.status === 'running'" type="primary" plain @click="runWorkflow">刷新候选</el-button>
         <el-button size="small" :loading="loading" @click="load">刷新列表</el-button>
         <el-dropdown trigger="click" @command="handleCandidateToolCommand">
           <el-button size="small">更多工具</el-button>
@@ -179,6 +179,7 @@
     </el-card>
 
     <SmallCapPolicyDialog
+      v-if="policyDialogVisible"
       v-model:visible="policyDialogVisible"
       :criteria="criteria"
       @updated="handlePolicyUpdated"
@@ -1977,20 +1978,14 @@
 <script setup lang="ts">
 import { mergeFutuOwnershipHistory } from '@/utils/futuOwnership'
 import {analystDistribution,futuAnalystProvenance} from '@/utils/analystSource'
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { StarFilled, SuccessFilled } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
-import AIRequestPrompt from '@/components/AIRequestPrompt.vue'
-import AIAnalysisResult from '@/components/AIAnalysisResult.vue'
 import type { AIAnalysisStructuredResult } from '@/api/types'
-import ProfitHistoryChart from '@/components/ProfitHistoryChart.vue'
-import TechnicalPriceHistoryChart from '@/components/TechnicalPriceHistoryChart.vue'
-import SmallCapPolicyDialog from '@/components/SmallCapPolicyDialog.vue'
 import StockDetailLayout from '@/components/StockDetailLayout.vue'
 import StockDataStatus from '@/components/StockDataStatus.vue'
-import InstitutionalOwnershipHistory from '@/components/InstitutionalOwnershipHistory.vue'
 import OwnershipProviderSection from '@/components/OwnershipProviderSection.vue'
 import type { TickerInstitutionalHoldingHistory } from '@/api/types'
 import type { StockDetailSection } from '@/utils/stockDetailSections'
@@ -2034,6 +2029,13 @@ import type {
   SmallCapPolicyRescoreResult,
   TechnicalHistoryBackfillResult,
 } from '@/api/types'
+
+const AIRequestPrompt = defineAsyncComponent(() => import('@/components/AIRequestPrompt.vue'))
+const AIAnalysisResult = defineAsyncComponent(() => import('@/components/AIAnalysisResult.vue'))
+const ProfitHistoryChart = defineAsyncComponent(() => import('@/components/ProfitHistoryChart.vue'))
+const TechnicalPriceHistoryChart = defineAsyncComponent(() => import('@/components/TechnicalPriceHistoryChart.vue'))
+const SmallCapPolicyDialog = defineAsyncComponent(() => import('@/components/SmallCapPolicyDialog.vue'))
+const InstitutionalOwnershipHistory = defineAsyncComponent(() => import('@/components/InstitutionalOwnershipHistory.vue'))
 
 const rows = ref<CandidateScore[]>([])
 const overview = ref<CandidateOverview | null>(null)
@@ -2149,6 +2151,8 @@ const discoveryStorage = ref<DiscoveryStorageHealth | null>(null)
 const cacheCleanupLoading = ref(false)
 const operationalDetailsExpanded = ref(false)
 const discoverySyncNow = ref(Date.now())
+let discoverySyncStatusSequence = 0
+let requestedDiscoveryRunID: number | undefined
 let discoverySyncPoll: ReturnType<typeof window.setInterval> | undefined
 let candidateSupplementalTimer: ReturnType<typeof window.setTimeout> | undefined
 const criteria = ref<CandidateSelectionCriteria | null>(null)
@@ -2288,27 +2292,40 @@ function requestParams() {
   return params
 }
 
-async function load() {
+let candidateListRequest: AbortController | undefined
+let lastCandidateSupplementalsAt = 0
+
+async function load(refreshSupplementals = true) {
   const sequence = ++candidateLoadSequence
+  candidateListRequest?.abort()
+  const request = new AbortController()
+  candidateListRequest = request
   loading.value = true
   try {
-    const res = await apiClient.get<ApiResponse<PageResult<CandidateScore>>>('/discovery/candidates', { params: requestParams() })
+    const res = await apiClient.get<ApiResponse<PageResult<CandidateScore>>>('/discovery/candidates', {
+      params: requestParams(),
+      signal: request.signal,
+    })
     if (sequence !== candidateLoadSequence) return
     rows.value = res.data.data.items || []
     total.value = res.data.data.total || 0
-    // Let Vue paint the primary table before the diagnostic cards start their
-    // own local database work. Otherwise an overview scan can make the page
-    // look busy even after the rows have arrived.
-    if (candidateSupplementalTimer) window.clearTimeout(candidateSupplementalTimer)
-    candidateSupplementalTimer = window.setTimeout(() => {
-      void loadUpcomingEarningsCount()
-      void refreshCandidateSupplementals()
-    }, 120)
+    if (refreshSupplementals || (!candidateSupplementalTimer && Date.now() - lastCandidateSupplementalsAt >= 15_000)) {
+      if (candidateSupplementalTimer) window.clearTimeout(candidateSupplementalTimer)
+      candidateSupplementalTimer = window.setTimeout(() => {
+        candidateSupplementalTimer = undefined
+        lastCandidateSupplementalsAt = Date.now()
+        void loadUpcomingEarningsCount()
+        void refreshCandidateSupplementals()
+      }, 120)
+    }
   } catch (err: any) {
     if (sequence !== candidateLoadSequence) return
     ElMessage.error(err?.response?.data?.message || '加载候选失败')
   } finally {
-    if (sequence === candidateLoadSequence) loading.value = false
+    if (sequence === candidateLoadSequence) {
+      candidateListRequest = undefined
+      loading.value = false
+    }
   }
 }
 
@@ -2348,17 +2365,32 @@ async function loadOverview() {
 }
 
 async function loadDiscoverySyncStatus() {
+  const sequence = ++discoverySyncStatusSequence
   try {
-    const res = await apiClient.get<ApiResponse<DiscoverySyncRun>>('/discovery/sync-status')
-    const run = res.data.data
-    discoverySyncRun.value = run?.id ? run : null
-    if (run?.id) {
-      const steps = await apiClient.get<ApiResponse<DiscoverySyncStep[]>>(`/discovery/sync-runs/${run.id}/steps`)
-      discoverySyncSteps.value = steps.data.data || []
-    } else {
-      discoverySyncSteps.value = []
-    }
+    const statusURL = requestedDiscoveryRunID
+      ? `/discovery/sync-runs/${requestedDiscoveryRunID}`
+      : '/discovery/sync-status'
+    const res = await apiClient.get<ApiResponse<DiscoverySyncRun>>(statusURL)
+    if (sequence !== discoverySyncStatusSequence) return
+    const run = res.data.data?.id ? res.data.data : null
+    if (run?.id !== discoverySyncRun.value?.id) discoverySyncSteps.value = []
+    discoverySyncRun.value = run
     discoverySyncNow.value = Date.now()
+    if (!run) return
+    if (run.status !== 'running') {
+      if (run.id === requestedDiscoveryRunID) {
+        requestedDiscoveryRunID = undefined
+        if (run.status === 'published') {
+          summary.value = null
+          ElMessage.success('小盘候选同步已完成')
+        }
+        else if (run.status === 'failed') ElMessage.error(run.error_message || '小盘候选同步失败')
+        void load()
+      }
+      return
+    }
+    const steps = await apiClient.get<ApiResponse<DiscoverySyncStep[]>>(`/discovery/sync-runs/${run.id}/steps`)
+    if (sequence === discoverySyncStatusSequence) discoverySyncSteps.value = steps.data.data || []
   } catch {
     // Lifecycle status is supplemental. A transient status read failure must
     // not prevent the candidate table itself from loading.
@@ -2411,7 +2443,7 @@ async function loadCriteria() {
 }
 
 async function handlePolicyUpdated() {
-  await Promise.allSettled([loadCriteria(), load(), loadHealth(), loadOverview()])
+  await Promise.allSettled([loadCriteria(), load()])
 }
 
 async function rescoreCurrentCandidates() {
@@ -2425,7 +2457,7 @@ async function rescoreCurrentCandidates() {
     } else {
       ElMessage.success(`重评分完成：A 型 ${result.before?.grade_a ?? 0} → ${result.after?.grade_a ?? 0}，B 型 ${result.before?.grade_b ?? 0} → ${result.after?.grade_b ?? 0}`)
     }
-    await Promise.allSettled([loadCriteria(), load(), loadHealth(), loadOverview()])
+    await Promise.allSettled([loadCriteria(), load()])
   } catch (error: any) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(error?.response?.data?.message || '重评分失败')
   } finally {
@@ -2545,35 +2577,19 @@ function eligibilityPreviousActual(result: SmallCapEligibilityCheckResult, condi
 async function runWorkflow() {
   workflowLoading.value = true
   try {
-    const res = await apiClient.post<ApiResponse<DiscoveryWorkflowResult>>(
-      '/discovery/candidates/refresh',
-      null,
-      // The full SEC universe refresh can take tens of minutes. Keep this
-      // request alive instead of using the API client's normal 10-second
-      // timeout, which would cancel the server-side workflow.
-      { timeout: 70 * 60 * 1000 },
-    )
-    health.value = res.data.data.health
-    summary.value = res.data.data.summary
-    await load()
-    if (res.data.data.status === 'published') {
-      const warmup = res.data.data.technical_history_warmup
-      if (warmup?.status === 'warning') {
-        ElMessage.warning(`小盘候选同步已完成；技术历史自动预热未完成：${warmup.error_message || '请稍后手动回填'}`)
-      } else if (warmup?.status === 'completed') {
-        ElMessage.success(`小盘候选真实同步已完成；技术历史已自动预热 ${warmup.result.requested_count} 个待补齐候选`)
-      } else {
-        ElMessage.success('小盘候选真实同步已完成')
-      }
-    } else if (res.data.data.status === 'market_failed') {
-      ElMessage.warning('证券与 SEC 数据已同步，行情候选阶段失败，请检查行情源配置')
-    } else {
-      ElMessage.info(`小盘候选同步状态：${res.data.data.status}`)
-    }
+    const res = await apiClient.post<ApiResponse<DiscoverySyncRun>>('/discovery/candidates/refresh', null, { params: { async: true } })
+    const run = res.data.data
+    requestedDiscoveryRunID = run.id
+    discoverySyncSteps.value = []
+    discoverySyncRun.value = run
+    discoverySyncNow.value = Date.now()
+    lastStatusPoll = 0
+    ElMessage.info('候选同步已开始，可在发现记录中查看进度')
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.message || '刷新候选工作流失败')
   } finally {
     workflowLoading.value = false
+    void loadDiscoverySyncStatus()
   }
 }
 
@@ -3383,7 +3399,7 @@ async function search() {
     else delete query.ticker
     await router.replace({ query })
   }
-  await load()
+  await load(false)
 }
 
 function reset() {
@@ -3478,14 +3494,14 @@ function setReadinessFilter(status: 'ready' | 'research_only' | 'blocked') {
 
 function onPageChange(next: number) {
   page.value = next
-  load()
+  load(false)
 }
 
 function onSortChange({ prop, order }: { prop?: string; order?: 'ascending' | 'descending' | null }) {
   sortState.sort_by = order && prop ? prop : ''
   sortState.sort_order = order === 'ascending' ? 'asc' : order === 'descending' ? 'desc' : ''
   page.value = 1
-  load()
+  load(false)
 }
 
 function gradeLabel(grade: string) {
@@ -4623,7 +4639,7 @@ watch(() => route.query.ticker, (ticker) => {
   if (nextTicker === filters.ticker.trim().toUpperCase()) return
   filters.ticker = nextTicker
   page.value = 1
-  void load()
+  void load(false)
 })
 
 let lastStatusPoll=0, statusPollRunning=false
@@ -4647,6 +4663,9 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  ++candidateLoadSequence
+  candidateListRequest?.abort()
+  ++discoverySyncStatusSequence
   document.removeEventListener('visibilitychange', resumeDiscoveryStatus)
   if (discoverySyncPoll) window.clearInterval(discoverySyncPoll)
   if (candidateSupplementalTimer) window.clearTimeout(candidateSupplementalTimer)

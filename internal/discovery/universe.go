@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"reflect"
 	"sort"
 	"strings"
@@ -1328,11 +1329,11 @@ func (c *Coordinator) resumeRetryableBatch(ctx context.Context, batch UniverseBa
 
 func hashSecurityInputs(records []SecuritySourceRecord, facts []ShareFact, financials []FinancialFact, insiders []InsiderTransaction, insiderCoverage []InsiderCoverage, insiderPlanDisclosures []InsiderPlanDisclosure, events []CapitalEvent, overrides []ManualSecurityOverride) (string, error) {
 	recordCopy := append([]SecuritySourceRecord(nil), records...)
-	sort.Slice(recordCopy, func(i, j int) bool { return canonicalLess(recordCopy[i], recordCopy[j]) })
+	sortCanonicalMetadataRecords(recordCopy)
 	factCopy := append([]ShareFact(nil), facts...)
-	sort.Slice(factCopy, func(i, j int) bool { return canonicalLess(factCopy[i], factCopy[j]) })
+	sort.Slice(factCopy, func(i, j int) bool { return canonicalShareLess(factCopy[i], factCopy[j]) })
 	financialCopy := append([]FinancialFact(nil), financials...)
-	sort.Slice(financialCopy, func(i, j int) bool { return canonicalLess(financialCopy[i], financialCopy[j]) })
+	sort.Slice(financialCopy, func(i, j int) bool { return canonicalFinancialLess(financialCopy[i], financialCopy[j]) })
 	insiderCopy := append([]InsiderTransaction(nil), insiders...)
 	sort.Slice(insiderCopy, func(i, j int) bool { return canonicalLess(insiderCopy[i], insiderCopy[j]) })
 	coverageCopy := append([]InsiderCoverage(nil), insiderCoverage...)
@@ -1342,16 +1343,57 @@ func hashSecurityInputs(records []SecuritySourceRecord, facts []ShareFact, finan
 	eventCopy := append([]CapitalEvent(nil), events...)
 	sort.Slice(eventCopy, func(i, j int) bool { return canonicalLess(eventCopy[i], eventCopy[j]) })
 	overrideCopy := canonicalManualOverrides(overrides)
-	return hashCanonicalContent(struct {
-		Records    []SecuritySourceRecord    `json:"records"`
-		Facts      []ShareFact               `json:"facts"`
-		Financials []FinancialFact           `json:"financials"`
-		Insiders   []InsiderTransaction      `json:"insiders"`
-		Coverage   []InsiderCoverage         `json:"insider_coverage"`
-		Plans      []InsiderPlanDisclosure   `json:"insider_plan_disclosures"`
-		Events     []CapitalEvent            `json:"events"`
-		Overrides  []canonicalManualOverride `json:"overrides"`
-	}{recordCopy, factCopy, financialCopy, insiderCopy, coverageCopy, disclosureCopy, eventCopy, overrideCopy})
+	digest := securityInputHasher{sum: sha256.New()}
+	digest.sum.Write([]byte{'{'})
+	hashSecurityInputArray(&digest, "records", recordCopy)
+	hashSecurityInputArray(&digest, "facts", factCopy)
+	hashSecurityInputArray(&digest, "financials", financialCopy)
+	hashSecurityInputArray(&digest, "insiders", insiderCopy)
+	hashSecurityInputArray(&digest, "insider_coverage", coverageCopy)
+	hashSecurityInputArray(&digest, "insider_plan_disclosures", disclosureCopy)
+	hashSecurityInputArray(&digest, "events", eventCopy)
+	hashSecurityInputArray(&digest, "overrides", overrideCopy)
+	if digest.err != nil {
+		return "", digest.err
+	}
+	digest.sum.Write([]byte{'}'})
+	return hex.EncodeToString(digest.sum.Sum(nil)), nil
+}
+
+type securityInputHasher struct {
+	sum       hash.Hash
+	hasFields bool
+	err       error
+}
+
+// Hash the original canonical JSON shape one row at a time. Holding the
+// entire encoded universe would duplicate all filing and financial data.
+func hashSecurityInputArray[T any](digest *securityInputHasher, field string, rows []T) {
+	if digest.err != nil {
+		return
+	}
+	if digest.hasFields {
+		digest.sum.Write([]byte{','})
+	}
+	digest.hasFields = true
+	digest.sum.Write([]byte(`"` + field + `":`))
+	if rows == nil {
+		digest.sum.Write([]byte("null"))
+		return
+	}
+	digest.sum.Write([]byte{'['})
+	for index, row := range rows {
+		if index != 0 {
+			digest.sum.Write([]byte{','})
+		}
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			digest.err = err
+			return
+		}
+		digest.sum.Write(encoded)
+	}
+	digest.sum.Write([]byte{']'})
 }
 
 func sourceVersionForOverrides(rows []ManualSecurityOverride, at time.Time) (SourceVersion, error) {
@@ -1382,6 +1424,54 @@ func canonicalLess(a, b any) bool {
 	return string(ab) < string(bb)
 }
 
+func canonicalFinancialLess(a, b FinancialFact) bool {
+	if cmp, safe := compareCanonicalIdentifiers(
+		[]string{a.CIK, a.Metric, a.Concept, a.Unit, a.Form, a.Accession},
+		[]string{b.CIK, b.Metric, b.Concept, b.Unit, b.Form, b.Accession},
+	); safe && cmp != 0 {
+		return cmp < 0
+	}
+	return canonicalLess(a, b)
+}
+
+func canonicalShareLess(a, b ShareFact) bool {
+	if cmp, safe := compareCanonicalIdentifiers(
+		[]string{a.CIK, a.Concept, a.Unit, a.Form, a.Accession},
+		[]string{b.CIK, b.Concept, b.Unit, b.Form, b.Accession},
+	); safe && cmp != 0 {
+		return cmp < 0
+	}
+	return canonicalLess(a, b)
+}
+
+// Restrict the fast comparison to identifiers that JSON emits unchanged
+// and whose bytes sort after the terminating quote of a shorter identifier.
+func compareCanonicalIdentifiers(a, b []string) (int, bool) {
+	for index, left := range a {
+		right := b[index]
+		if left == right {
+			continue
+		}
+		if !plainCanonicalIdentifier(left) || !plainCanonicalIdentifier(right) {
+			return 0, false
+		}
+		return strings.Compare(left, right), true
+	}
+	return 0, true
+}
+
+func plainCanonicalIdentifier(value string) bool {
+	for i := 0; i < len(value); i++ {
+		switch c := value[i]; {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c == '-' || c == '_' || c == ':' || c == '.' || c == '/':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeMetadataRecords(input []SecuritySourceRecord) ([]SecuritySourceRecord, error) {
 	seen := map[string]SecuritySourceRecord{}
 	for _, row := range input {
@@ -1399,8 +1489,34 @@ func normalizeMetadataRecords(input []SecuritySourceRecord) ([]SecuritySourceRec
 	for _, row := range seen {
 		result = append(result, row)
 	}
-	sort.Slice(result, func(i, j int) bool { return canonicalLess(result[i], result[j]) })
+	sortCanonicalMetadataRecords(result)
 	return result, nil
+}
+
+// The prefix matches the first four serialized fields. Most issuers can be
+// compared without serializing their entire filing history.
+func sortCanonicalMetadataRecords(records []SecuritySourceRecord) {
+	type sortEntry struct {
+		record SecuritySourceRecord
+		prefix string
+	}
+	entries := make([]sortEntry, len(records))
+	for index, record := range records {
+		prefix, _ := json.Marshal(struct {
+			SecurityID             uint
+			SourceKey, CIK, Ticker string
+		}{record.SecurityID, record.SourceKey, record.CIK, record.Ticker})
+		entries[index] = sortEntry{record: record, prefix: string(prefix)}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].prefix != entries[j].prefix {
+			return entries[i].prefix < entries[j].prefix
+		}
+		return canonicalLess(entries[i].record, entries[j].record)
+	})
+	for index, entry := range entries {
+		records[index] = entry.record
+	}
 }
 
 func normalizeShareFacts(input []ShareFact) ([]ShareFact, error) {
@@ -1419,7 +1535,7 @@ func normalizeShareFacts(input []ShareFact) ([]ShareFact, error) {
 	for _, row := range seen {
 		result = append(result, row)
 	}
-	sort.Slice(result, func(i, j int) bool { return canonicalLess(result[i], result[j]) })
+	sort.Slice(result, func(i, j int) bool { return canonicalShareLess(result[i], result[j]) })
 	return result, nil
 }
 
@@ -1449,7 +1565,7 @@ func normalizeFinancialFactsWithProgress(input []FinancialFact, progress func(pr
 	if progress != nil {
 		progress(len(input), len(input), fmt.Sprintf("已去重为 %d 条财务事实，正在稳定排序", len(result)))
 	}
-	sort.Slice(result, func(i, j int) bool { return canonicalLess(result[i], result[j]) })
+	sort.Slice(result, func(i, j int) bool { return canonicalFinancialLess(result[i], result[j]) })
 	return result, nil
 }
 
@@ -2238,6 +2354,9 @@ func validateSecurityStage(db *gorm.DB, batchID string, classifications, selecti
 func (c *Coordinator) publish(ctx context.Context, batch UniverseBatch, count int) (UniverseBatch, error) {
 	now := c.Clock()
 	err := c.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := checkDiscoverySyncLease(ctx, tx); err != nil {
+			return err
+		}
 		result := tx.Model(&UniverseBatch{}).Where("batch_id = ? AND status = ?", batch.BatchID, BatchStatusDraft).Updates(map[string]any{"status": BatchStatusPublished, "record_count": count, "completed_at": now})
 		if result.Error != nil {
 			return result.Error
@@ -2251,6 +2370,10 @@ func (c *Coordinator) publish(ctx context.Context, batch UniverseBatch, count in
 		pointer := CurrentBatchPointer{Kind: batch.Kind, BatchID: batch.BatchID, UpdatedAt: now}
 		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "kind"}}, DoUpdates: clause.AssignmentColumns([]string{"batch_id", "updated_at"})}).Create(&pointer).Error
 	})
+	if errors.Is(err, errDiscoverySyncLeaseLost) {
+		// A replacement run may already be resuming this draft.
+		return batch, err
+	}
 	if err != nil {
 		return c.failBatch(ctx, batch, err)
 	}

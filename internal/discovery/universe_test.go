@@ -22,6 +22,45 @@ type fakeMetadataSource struct {
 	err     error
 }
 
+func TestSecurityInputHashPreservesCanonicalOrderAndDigest(t *testing.T) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	records := []SecuritySourceRecord{
+		{SecurityID: 2, SourceKey: "a", CIK: "0000000001", Ticker: "A"},
+		{SecurityID: 12, SourceKey: "a\"", CIK: "0000000002", Ticker: "B"},
+		{SecurityID: 2, SourceKey: "a", CIK: "0000000001", Ticker: "A", FilingMetadata: []FilingMetadata{{Form: "10-K", FiledAt: now}}},
+	}
+	shares := []ShareFact{
+		{CIK: "0000000002", Shares: 20},
+		{CIK: "0000000001", Form: "A", Shares: 15},
+		{CIK: "0000000001", Form: "A <", Shares: 10},
+	}
+	facts := []FinancialFact{
+		{CIK: "0000000002", AmountMicros: 2000, PeriodEnd: now},
+		{CIK: "0000000001", Form: "10-Q", AmountMicros: 1100, PeriodEnd: now},
+		{CIK: "0000000001", Form: "10-Q", AmountMicros: 1000, PeriodEnd: now.AddDate(0, -3, 0)},
+	}
+	got, err := hashSecurityInputs(records, shares, facts, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(records, func(i, j int) bool { return canonicalLess(records[i], records[j]) })
+	sort.Slice(shares, func(i, j int) bool { return canonicalLess(shares[i], shares[j]) })
+	sort.Slice(facts, func(i, j int) bool { return canonicalLess(facts[i], facts[j]) })
+	want, err := hashCanonicalContent(struct {
+		Records    []SecuritySourceRecord    `json:"records"`
+		Facts      []ShareFact               `json:"facts"`
+		Financials []FinancialFact           `json:"financials"`
+		Insiders   []InsiderTransaction      `json:"insiders"`
+		Coverage   []InsiderCoverage         `json:"insider_coverage"`
+		Plans      []InsiderPlanDisclosure   `json:"insider_plan_disclosures"`
+		Events     []CapitalEvent            `json:"events"`
+		Overrides  []canonicalManualOverride `json:"overrides"`
+	}{Records: records, Facts: shares, Financials: facts, Overrides: []canonicalManualOverride{}})
+	if err != nil || got != want {
+		t.Fatalf("streaming digest = %s, canonical = %s, error = %v", got, want, err)
+	}
+}
+
 func (f fakeMetadataSource) Load(context.Context) ([]SecuritySourceRecord, SourceVersion, error) {
 	return f.records, f.version, f.err
 }

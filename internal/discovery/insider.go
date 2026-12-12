@@ -13,9 +13,11 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -115,6 +117,7 @@ type SECForm4InsiderSource struct {
 	LookbackDays    int
 	DocumentTimeout time.Duration
 	OnProgress      func(Form4IngestionProgress)
+	IssuerWorkers   int
 }
 
 // LoadInsiderPlanDisclosuresWithMetadata loads structured Form 144 notices
@@ -212,151 +215,6 @@ func (s SECForm4InsiderSource) LoadInsiderTransactionsWithCoverage(ctx context.C
 	return s.LoadInsiderTransactionsWithMetadata(ctx, records, metadataVersion, allowed, asOf)
 }
 
-// LoadInsiderTransactionsWithMetadata reuses the submissions metadata already
-// loaded by the security workflow. This avoids reparsing submissions.zip just
-// to discover Form 4 accession numbers.
-func (s SECForm4InsiderSource) loadInsiderTransactionsWithMetadataLegacy(ctx context.Context, records []SecuritySourceRecord, metadataVersion SourceVersion, allowed map[string]struct{}, asOf time.Time) ([]InsiderTransaction, []InsiderCoverage, SourceVersion, error) {
-	if s.Downloader == nil {
-		return nil, nil, SourceVersion{}, fmt.Errorf("SEC Form 4 downloader is required")
-	}
-	lookback := s.LookbackDays
-	if lookback <= 0 {
-		lookback = 180
-	}
-	baseURL := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = "https://www.sec.gov/Archives/edgar/data"
-	}
-	cutoff := asOf.AddDate(0, 0, -lookback)
-	type downloadedDoc struct {
-		Filing FilingMetadata
-		Result DownloadResult
-	}
-	downloads := []downloadedDoc{}
-	transactions := []InsiderTransaction{}
-	coverageByCIK := make(map[string]*InsiderCoverage, len(allowed))
-	for cik := range allowed {
-		coverageByCIK[cik] = &InsiderCoverage{CIK: cik, Status: InsiderCoverageUnavailable, CheckedAt: asOf}
-	}
-	processedIssuers := 0
-	processedCIKs := make(map[string]struct{}, len(allowed))
-	if s.OnProgress != nil {
-		s.OnProgress(Form4IngestionProgress{TotalIssuers: len(allowed)})
-	}
-	for _, record := range records {
-		coverage, ok := coverageByCIK[record.CIK]
-		if !ok {
-			continue
-		}
-		if _, duplicate := processedCIKs[record.CIK]; duplicate {
-			continue
-		}
-		processedCIKs[record.CIK] = struct{}{}
-		// The record itself proves submissions metadata was available for this
-		// issuer, even when it contains no Form 4 in the requested window.
-		coverage.Status = InsiderCoverageCoveredNoFilings
-		for _, filing := range record.FilingMetadata {
-			if err := ctx.Err(); err != nil {
-				return nil, nil, SourceVersion{}, err
-			}
-			if filing.CIK != record.CIK {
-				continue
-			}
-			if !eligibleForm4Filing(filing, cutoff, asOf) {
-				continue
-			}
-			coverage.EligibleFilings++
-			sourceURL, cacheKey, err := form4DocumentLocation(baseURL, filing)
-			if err != nil {
-				coverage.MalformedDocuments++
-				continue
-			}
-			// Form 4 attachments are immutable once accessioned. Reusing the
-			// local copy avoids thousands of unnecessary SEC requests on every
-			// daily universe refresh.
-			download, err := s.Downloader.DownloadWithCacheTTL(ctx, sourceURL, cacheKey, nil, -1)
-			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, nil, SourceVersion{}, ctxErr
-				}
-				if IsDownloadHTTPStatus(err, http.StatusNotFound) || IsDownloadHTTPStatus(err, http.StatusGone) {
-					// SEC submissions metadata can retain a historical primary
-					// document name after the attachment is removed or replaced.
-					// A permanent 404/410 is not a source outage and must not make
-					// every daily universe refresh fail.
-					coverage.PermanentDocumentFailures++
-					continue
-				}
-				// A historical Form 4 attachment can disappear temporarily or
-				// suffer a transient SEC/network failure. Keep the daily universe
-				// usable when other ownership documents remain available.
-				coverage.TransientDocumentFailures++
-				continue
-			}
-			coverage.DownloadedDocuments++
-			parsed, parseErr := parseCachedForm4Document(download, filing.Accession, sourceURL)
-			if parseErr != nil {
-				// submissions.json commonly names an xslF345* wrapper. SEC serves
-				// HTML at that path even though the raw ownership XML is stored at
-				// the filing root with the same filename. Retry only this safe,
-				// deterministic alternate path before declaring the filing malformed.
-				if fallbackURL, fallbackCacheKey, ok := form4RawOwnershipFallbackLocation(baseURL, filing); ok {
-					fallback, fallbackErr := s.Downloader.DownloadWithCacheTTL(ctx, fallbackURL, fallbackCacheKey, nil, -1)
-					if fallbackErr == nil {
-						coverage.DownloadedDocuments++
-						parsed, parseErr = parseCachedForm4Document(fallback, filing.Accession, fallbackURL)
-						if parseErr == nil {
-							sourceURL, download = fallbackURL, fallback
-						}
-					} else if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, nil, SourceVersion{}, ctxErr
-					} else if IsDownloadHTTPStatus(fallbackErr, http.StatusNotFound) || IsDownloadHTTPStatus(fallbackErr, http.StatusGone) {
-						coverage.PermanentDocumentFailures++
-						continue
-					} else {
-						coverage.TransientDocumentFailures++
-						continue
-					}
-				}
-			}
-			if parseErr != nil {
-				// One malformed ownership document must not invalidate the whole
-				// small-cap universe run.
-				coverage.MalformedDocuments++
-				continue
-			}
-			coverage.ParsedDocuments++
-			coverage.TransactionCount += len(parsed)
-			transactions = append(transactions, parsed...)
-			downloads = append(downloads, downloadedDoc{Filing: filing, Result: download})
-		}
-		processedIssuers++
-		if s.OnProgress != nil && (processedIssuers%25 == 0 || processedIssuers == len(allowed)) {
-			s.OnProgress(Form4IngestionProgress{ProcessedIssuers: processedIssuers, TotalIssuers: len(allowed)})
-		}
-	}
-	if s.OnProgress != nil && processedIssuers != len(allowed) {
-		s.OnProgress(Form4IngestionProgress{ProcessedIssuers: len(allowed), TotalIssuers: len(allowed)})
-	}
-	coverages := normalizeInsiderCoverage(coverageByCIK)
-	sort.Slice(transactions, func(i, j int) bool { return canonicalLess(transactions[i], transactions[j]) })
-	versionHash := sha256.New()
-	versionHash.Write([]byte(metadataVersion.SHA256 + "\n" + InsiderParserVersion + "\n" + InsiderCoverageVersion + "\n"))
-	for _, doc := range downloads {
-		versionHash.Write([]byte(doc.Filing.Accession + "\n" + doc.Result.SHA256 + "\n"))
-	}
-	digest := hex.EncodeToString(versionHash.Sum(nil))
-	for _, coverage := range coverages {
-		versionHash.Write([]byte(fmt.Sprintf("%s:%s:%d:%d:%d:%d:%d:%d\n", coverage.CIK, coverage.Status, coverage.EligibleFilings, coverage.ParsedDocuments, coverage.TransactionCount, coverage.PermanentDocumentFailures, coverage.TransientDocumentFailures, coverage.MalformedDocuments)))
-	}
-	digest = hex.EncodeToString(versionHash.Sum(nil))
-	version := metadataVersion.Version + "+" + InsiderParserVersion + "+" + InsiderCoverageVersion
-	if version == "+"+InsiderParserVersion+"+"+InsiderCoverageVersion {
-		version = digest + "+" + InsiderParserVersion + "+" + InsiderCoverageVersion
-	}
-	return transactions, coverages, SourceVersion{Source: "insiders:sec-form4", Version: version, SHA256: digest, EffectiveAt: metadataVersion.EffectiveAt}, nil
-}
-
 // LoadInsiderTransactionsWithMetadata checkpoints groups of issuers after
 // their Form 4 documents have been downloaded and parsed. A deadline in a later
 // group therefore resumes from the first unfinished group instead of walking
@@ -402,53 +260,33 @@ func (s SECForm4InsiderSource) LoadInsiderTransactionsWithMetadata(ctx context.C
 	transactions := []InsiderTransaction{}
 	documents := []form4DocumentEvidence{}
 	processedIssuers := 0
-	for start := 0; start < len(issuerCIKs); start += form4CheckpointChunkSize {
-		end := start + form4CheckpointChunkSize
-		if end > len(issuerCIKs) {
-			end = len(issuerCIKs)
+	workers := max(1, min(s.IssuerWorkers, 8))
+	for start := 0; start < len(issuerCIKs); start += workers * form4CheckpointChunkSize {
+		end := min(start+workers*form4CheckpointChunkSize, len(issuerCIKs))
+		chunkCount := (end - start + form4CheckpointChunkSize - 1) / form4CheckpointChunkSize
+		artifacts := make([]form4IssuerChunkArtifact, chunkCount)
+		errs := make([]error, chunkCount)
+		var group sync.WaitGroup
+		for i := 0; i < chunkCount; i++ {
+			chunkStart := start + i*form4CheckpointChunkSize
+			ciks := issuerCIKs[chunkStart:min(chunkStart+form4CheckpointChunkSize, end)]
+			group.Go(func() {
+				artifacts[i], errs[i] = s.loadForm4IssuerChunk(ctx, issuerByCIK, metadataVersion.SHA256, effectiveDate, lookback, baseURL, ciks, asOf, cutoff)
+			})
 		}
-		chunkCIKs := append([]string(nil), issuerCIKs[start:end]...)
-		artifactKey, err := form4IssuerChunkKey(metadataVersion.SHA256, effectiveDate, lookback, baseURL, chunkCIKs)
-		if err != nil {
-			return nil, nil, SourceVersion{}, err
-		}
-		var artifact form4IssuerChunkArtifact
-		resumed := false
-		if strings.TrimSpace(s.Downloader.CacheDir) != "" {
-			artifact, resumed, err = loadForm4IssuerChunk(s.Downloader.CacheDir, artifactKey, chunkCIKs)
-			if err != nil {
-				return nil, nil, SourceVersion{}, err
+		group.Wait()
+		for i, artifact := range artifacts {
+			if errs[i] != nil {
+				return nil, nil, SourceVersion{}, errs[i]
 			}
-		}
-		if !resumed {
-			artifact = form4IssuerChunkArtifact{ArtifactKey: artifactKey, CIKs: chunkCIKs}
-			cacheable := true
-			for _, cik := range chunkCIKs {
-				issuerTransactions, coverage, issuerDocuments, issuerErr := s.loadForm4Issuer(ctx, issuerByCIK[cik], asOf, cutoff, baseURL)
-				if issuerErr != nil {
-					return nil, nil, SourceVersion{}, issuerErr
-				}
-				if coverage.TransientDocumentFailures > 0 {
-					cacheable = false
-				}
-				artifact.Transactions = append(artifact.Transactions, issuerTransactions...)
-				artifact.Coverage = append(artifact.Coverage, coverage)
-				artifact.Documents = append(artifact.Documents, issuerDocuments...)
+			transactions = append(transactions, artifact.Transactions...)
+			documents = append(documents, artifact.Documents...)
+			for _, saved := range artifact.Coverage {
+				saved.CheckedAt = asOf
+				coverageByCIK[saved.CIK] = &saved
 			}
-			if cacheable && strings.TrimSpace(s.Downloader.CacheDir) != "" {
-				if err := saveForm4IssuerChunk(s.Downloader.CacheDir, artifact); err != nil {
-					return nil, nil, SourceVersion{}, err
-				}
-			}
+			processedIssuers += len(artifact.CIKs)
 		}
-		transactions = append(transactions, artifact.Transactions...)
-		documents = append(documents, artifact.Documents...)
-		for i := range artifact.Coverage {
-			coverage := artifact.Coverage[i]
-			coverage.CheckedAt = asOf
-			coverageByCIK[coverage.CIK] = &coverage
-		}
-		processedIssuers += len(chunkCIKs)
 		if s.OnProgress != nil {
 			s.OnProgress(Form4IngestionProgress{ProcessedIssuers: processedIssuers, TotalIssuers: len(issuerCIKs)})
 		}
@@ -471,20 +309,112 @@ func (s SECForm4InsiderSource) LoadInsiderTransactionsWithMetadata(ctx context.C
 	return transactions, coverages, SourceVersion{Source: "insiders:sec-form4", Version: version, SHA256: digest, EffectiveAt: metadataVersion.EffectiveAt}, nil
 }
 
-func (s SECForm4InsiderSource) loadForm4Issuer(ctx context.Context, record SecuritySourceRecord, asOf, cutoff time.Time, baseURL string) ([]InsiderTransaction, InsiderCoverage, []form4DocumentEvidence, error) {
-	coverage := InsiderCoverage{CIK: record.CIK, Status: InsiderCoverageCoveredNoFilings, CheckedAt: asOf}
+func (s SECForm4InsiderSource) loadForm4IssuerChunk(
+	ctx context.Context, issuers map[string]SecuritySourceRecord, metadataSHA, effectiveDate string,
+	lookback int, baseURL string, ciks []string, asOf, cutoff time.Time,
+) (form4IssuerChunkArtifact, error) {
+	if err := ctx.Err(); err != nil {
+		return form4IssuerChunkArtifact{}, err
+	}
+	legacyKey, err := form4IssuerChunkKey(metadataSHA, effectiveDate, lookback, baseURL, ciks)
+	if err != nil {
+		return form4IssuerChunkArtifact{}, err
+	}
+	inputs := make([][]FilingMetadata, len(ciks))
+	for i, cik := range ciks {
+		inputs[i] = eligibleForm4Inputs(issuers[cik], cutoff, asOf)
+	}
+	key, err := hashCanonicalContent(struct {
+		Format, BaseURL, Parser, Coverage string
+		CIKs                              []string
+		Filings                           [][]FilingMetadata
+	}{"form4-issuer-filings-v1", baseURL, InsiderParserVersion, InsiderCoverageVersion, ciks, inputs})
+	if err != nil {
+		return form4IssuerChunkArtifact{}, err
+	}
+	cacheDir := strings.TrimSpace(s.Downloader.CacheDir)
+	if cacheDir != "" {
+		artifact, resumed, err := loadForm4IssuerChunk(cacheDir, key, ciks)
+		if err != nil || resumed {
+			return artifact, err
+		}
+		artifact, resumed, err = loadForm4IssuerChunk(cacheDir, legacyKey, ciks)
+		if err != nil {
+			return form4IssuerChunkArtifact{}, err
+		}
+		if resumed && len(artifact.Coverage) == len(ciks) {
+			matches := true
+			for i, coverage := range artifact.Coverage {
+				prior := coverage.CheckedAt
+				if coverage.CIK != ciks[i] || !slices.Equal(inputs[i], eligibleForm4Inputs(issuers[ciks[i]], prior.AddDate(0, 0, -lookback), prior)) {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				if completeForm4Artifact(artifact) {
+					artifact.ArtifactKey = key
+					if err := saveForm4IssuerChunk(cacheDir, artifact); err != nil {
+						return form4IssuerChunkArtifact{}, err
+					}
+				}
+				return artifact, nil
+			}
+		}
+	}
+	artifact := form4IssuerChunkArtifact{ArtifactKey: key, CIKs: ciks}
+	cacheable := true
+	for i, cik := range ciks {
+		transactions, coverage, documents, err := s.loadForm4Issuer(ctx, cik, inputs[i], asOf, baseURL)
+		if err != nil {
+			return form4IssuerChunkArtifact{}, err
+		}
+		cacheable = cacheable && coverage.TransientDocumentFailures == 0
+		artifact.Transactions = append(artifact.Transactions, transactions...)
+		artifact.Coverage = append(artifact.Coverage, coverage)
+		artifact.Documents = append(artifact.Documents, documents...)
+	}
+	if cacheable && cacheDir != "" {
+		if !completeForm4Artifact(artifact) {
+			artifact.ArtifactKey = legacyKey
+		}
+		if err := saveForm4IssuerChunk(cacheDir, artifact); err != nil {
+			return form4IssuerChunkArtifact{}, err
+		}
+	}
+	return artifact, nil
+}
+
+func eligibleForm4Inputs(issuer SecuritySourceRecord, cutoff, asOf time.Time) []FilingMetadata {
+	var result []FilingMetadata
+	for _, filing := range issuer.FilingMetadata {
+		if filing.CIK == issuer.CIK && eligibleForm4Filing(filing, cutoff, asOf) {
+			result = append(result, filing)
+		}
+	}
+	return result
+}
+
+func completeForm4Artifact(artifact form4IssuerChunkArtifact) bool {
+	for _, row := range artifact.Coverage {
+		if row.EligibleFilings != row.ParsedDocuments {
+			return false
+		}
+	}
+	return true
+}
+
+func (s SECForm4InsiderSource) loadForm4Issuer(ctx context.Context, cik string, filings []FilingMetadata, asOf time.Time, baseURL string) ([]InsiderTransaction, InsiderCoverage, []form4DocumentEvidence, error) {
+	coverage := InsiderCoverage{CIK: cik, Status: InsiderCoverageCoveredNoFilings, CheckedAt: asOf}
 	transactions := []InsiderTransaction{}
 	documents := []form4DocumentEvidence{}
 	documentTimeout := s.DocumentTimeout
 	if documentTimeout <= 0 {
 		documentTimeout = form4DocumentRequestTimeout
 	}
-	for _, filing := range record.FilingMetadata {
+	for _, filing := range filings {
 		if err := ctx.Err(); err != nil {
 			return nil, InsiderCoverage{}, nil, err
-		}
-		if filing.CIK != record.CIK || !eligibleForm4Filing(filing, cutoff, asOf) {
-			continue
 		}
 		coverage.EligibleFilings++
 		locations, err := preferredForm4DocumentLocations(baseURL, filing)

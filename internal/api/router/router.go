@@ -284,6 +284,7 @@ func New(deps Dependencies) (*gin.Engine, error) {
 		api.GET("/discovery/provider-runs", app.ListDiscoveryProviderRuns)
 		api.GET("/discovery/sync-status", app.GetDiscoverySyncStatus)
 		api.GET("/discovery/sync-runs", app.ListDiscoverySyncRuns)
+		api.GET("/discovery/sync-runs/:id", app.GetDiscoverySyncRun)
 		api.GET("/discovery/sync-runs/:id/steps", app.ListDiscoverySyncSteps)
 		api.GET("/discovery/storage-health", app.GetDiscoveryStorageHealth)
 		api.GET("/discovery/storage/cache-cleanup-preview", app.PreviewDiscoveryCacheCleanup)

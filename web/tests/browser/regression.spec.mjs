@@ -24,6 +24,107 @@ test.beforeEach(async ({ context }) => {
   })
 })
 
+test('候选同步忽略上一轮迟到的步骤响应', async ({ page }) => {
+  await page.goto(`${fixtureURL}/__test/reset?scenario=success`)
+  await page.route('**/api/insider-trading-plans/tickers?*', route => route.fulfill({ json: { data: { count: 0 } } }))
+  await page.route('**/api/ai/providers', route => route.fulfill({ json: { data: [] } }))
+  let statusRequests = 0
+  let releaseOldSteps
+  const oldStepsGate = new Promise(resolve => { releaseOldSteps = resolve })
+  let oldStepsRequested = false
+  const startedAt = new Date().toISOString()
+  const step = message => ({ phase: 'security-metadata', status: 'running', message, updated_at: startedAt })
+  await page.route('**/api/discovery/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/sync-status')) {
+      return route.fulfill({ json: { data: { id: ++statusRequests, status: 'running', phase: 'security_universe', started_at: startedAt } } })
+    }
+    if (path.endsWith('/sync-runs/1/steps')) {
+      oldStepsRequested = true
+      await oldStepsGate
+      return route.fulfill({ json: { data: [step('上一轮进度')] } })
+    }
+    if (path.endsWith('/steps')) return route.fulfill({ json: { data: [step('当前进度')] } })
+    if (path.endsWith('/candidates')) return route.fulfill({ json: { data: { items: [], total: 0 } } })
+    return route.abort()
+  })
+  try {
+    await page.goto(`${fixtureURL}/discovery-candidates`)
+    await expect.poll(() => oldStepsRequested).toBe(true)
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    const progress = page.locator('.discovery-sync-progress-heading')
+    await expect(progress).toContainText('当前进度')
+    const oldResponse = page.waitForResponse(response => response.url().endsWith('/sync-runs/1/steps'))
+    releaseOldSteps()
+    await (await oldResponse).finished()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await expect(progress).toContainText('当前进度')
+  } finally {
+    releaseOldSteps()
+  }
+})
+
+test('候选刷新接受后台任务后按任务 ID 查询终态', async ({ page }) => {
+  await page.goto(`${fixtureURL}/__test/reset?scenario=success`)
+  await page.route('**/api/insider-trading-plans/tickers?*', route => route.fulfill({ json: { data: { count: 0 } } }))
+  await page.route('**/api/ai/providers', route => route.fulfill({ json: { data: [] } }))
+  const run = { id: 41, kind: 'full', status: 'running', phase: 'security_universe', started_at: new Date().toISOString() }
+  let submitCount = 0
+  let runReads = 0
+  let finished = false
+  await page.route('**/api/discovery/**', async route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/candidates/refresh')) {
+      expect(route.request().method()).toBe('POST')
+      expect(url.searchParams.get('async')).toBe('true')
+      submitCount++
+      return route.fulfill({ status: 202, json: { data: run } })
+    }
+    if (url.pathname.endsWith('/sync-status')) return route.fulfill({ json: { data: null } })
+    if (url.pathname.endsWith('/sync-runs/41')) {
+      runReads++
+      const data = finished ? { ...run, status: 'published', phase: 'completed', completed_at: run.started_at } : run
+      return route.fulfill({ json: { data } })
+    }
+    if (url.pathname.endsWith('/steps')) return route.fulfill({ json: { data: [] } })
+    if (url.pathname.endsWith('/candidates')) return route.fulfill({ json: { data: { items: [], total: 0 } } })
+    return route.abort()
+  })
+  await page.goto(`${fixtureURL}/discovery-candidates`)
+  const refresh = page.getByRole('button', { name: '刷新候选', exact: true })
+  await refresh.click()
+  await expect.poll(() => runReads).toBeGreaterThan(0)
+  await expect(refresh).toBeDisabled()
+  finished = true
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByText('工作流已完成', { exact: true })).toBeVisible()
+  await expect(refresh).toBeEnabled()
+  expect(submitCount).toBe(1)
+})
+
+test('重复查询候选复用近期健康概览', async ({ page }) => {
+  await page.goto(`${fixtureURL}/__test/reset?scenario=success`)
+  await page.route('**/api/insider-trading-plans/tickers?*', route => route.fulfill({ json: { data: { count: 0 } } }))
+  await page.route('**/api/ai/providers', route => route.fulfill({ json: { data: [] } }))
+  let healthReads = 0
+  await page.route('**/api/discovery/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/candidates/health')) {
+      healthReads++
+      return route.fulfill({ json: { data: null } })
+    }
+    if (url.pathname.endsWith('/candidates')) return route.fulfill({ json: { data: { items: [], total: 0 } } })
+    return route.abort()
+  })
+  await page.goto(`${fixtureURL}/discovery-candidates`)
+  await expect.poll(() => healthReads).toBe(1)
+  const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/candidates'))
+  await page.getByRole('button', { name: '查询', exact: true }).click()
+  await (await read).finished()
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)))
+  expect(healthReads).toBe(1)
+})
+
 test('日线图在空白处、成交额及边缘悬浮显示当日明细，切换范围清除旧提示',async({page})=>{
  await page.goto(`${fixtureURL}/__test/reset?scenario=success`)
  const history=Array.from({length:220},(_,i)=>{

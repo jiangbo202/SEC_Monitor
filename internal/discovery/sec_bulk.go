@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type ShareFact struct {
@@ -37,6 +39,7 @@ type SECBulkSource struct {
 	TickerURL, SubmissionsURL, CompanyFactsURL string
 	Limits                                     ZIPParseLimits
 	CacheTTL                                   time.Duration
+	QualityDB                                  *gorm.DB
 }
 
 // SecurityFundamentals is the result of one companyfacts.zip parse pass. Share
@@ -196,20 +199,31 @@ func (r *recentFilings) UnmarshalJSON(data []byte) error {
 }
 
 func ParseSECSubmissionsZIP(z *zip.Reader, limits ZIPParseLimits) (map[string]SecuritySourceRecord, error) {
-	if err := validateParseLimits(limits); err != nil {
+	return parseSECSubmissionsZIP(context.Background(), z, nil, limits)
+}
+
+func parseSECSubmissionsZIP(ctx context.Context, z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits) (map[string]SecuritySourceRecord, error) {
+	return parseSECSubmissionsWithReview(ctx, z, allowed, limits, nil)
+}
+
+func parseSECSubmissionsWithReview(ctx context.Context, z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits, review *secArchiveReview) (map[string]SecuritySourceRecord, error) {
+	if err := validateParseLimits(z, limits); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	out := map[string]SecuritySourceRecord{}
 	var total int64
-	for i, f := range z.File {
+	for _, f := range z.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if f.FileInfo().IsDir() {
 			if !safeZIPName(f.Name) {
 				return nil, fmt.Errorf("invalid SEC submissions ZIP directory %q", f.Name)
 			}
 			continue
-		}
-		if limits.MaxEntries > 0 && i >= limits.MaxEntries {
-			return nil, fmt.Errorf("ZIP entry count exceeds limit")
 		}
 		if f.Name == "placeholder.txt" {
 			continue
@@ -224,111 +238,141 @@ func ParseSECSubmissionsZIP(z *zip.Reader, limits ZIPParseLimits) (map[string]Se
 		if m[1] == "0000000000" {
 			return nil, fmt.Errorf("invalid SEC submissions CIK in entry %q", f.Name)
 		}
+		if _, ok := allowed[m[1]]; allowed != nil && !ok {
+			continue
+		}
 		if err := checkDeclaredZIPSize(f, limits.MaxEntryBytes, limits.MaxTotalBytes-total); err != nil {
 			return nil, err
 		}
 		var s submission
-		n, err := decodeZIPJSON(f, limits.MaxEntryBytes, &s, false)
-		if err != nil {
-			return nil, fmt.Errorf("submission CIK %s: %w", m[1], err)
-		}
+		n, err := decodeZIPJSON(ctx, f, limits.MaxEntryBytes, &s, false)
 		if n > limits.MaxTotalBytes-total {
 			return nil, fmt.Errorf("ZIP aggregate decoded bytes exceed limit")
 		}
 		total += n
-		cik, err := normalizeCIK(s.CIK)
+		cik := m[1]
 		if err != nil {
-			return nil, fmt.Errorf("submission CIK %s: invalid cik", m[1])
+			if err := review.reject(ctx, cik, fmt.Errorf("submission CIK %s: %w", cik, err)); err != nil {
+				return nil, err
+			}
+			delete(out, cik)
+			continue
 		}
-		if cik != m[1] {
-			return nil, fmt.Errorf("submission CIK %s does not match filename", cik)
+		rec, err := normalizeSubmission(ctx, s, cik)
+		if err != nil {
+			if err := review.reject(ctx, cik, err); err != nil {
+				return nil, err
+			}
+			delete(out, cik)
+			continue
 		}
-		nforms := len(s.Filings.Recent.Form)
-		for name, col := range map[string][]string{"accessionNumber": s.Filings.Recent.AccessionNumber, "filingDate": s.Filings.Recent.FilingDate, "reportDate": s.Filings.Recent.ReportDate, "acceptanceDateTime": s.Filings.Recent.AcceptanceDate, "primaryDocument": s.Filings.Recent.PrimaryDocument, "items": s.Filings.Recent.Items} {
-			if s.Filings.Recent.present[name] && len(col) != nforms {
-				return nil, fmt.Errorf("submission CIK %s recent %s length mismatch", cik, name)
-			}
-		}
-		name := strings.TrimSpace(s.Name)
-		rec := SecuritySourceRecord{CIK: cik, CompanyName: name, SecurityName: name, SICDescription: strings.TrimSpace(s.SICDescription), StateOfIncorporation: strings.TrimSpace(s.State)}
-		if s.SIC != "" {
-			if strings.Trim(s.SIC, "0123456789") != "" {
-				return nil, fmt.Errorf("submission CIK %s invalid SIC", cik)
-			}
-			rec.SIC, err = strconv.Atoi(s.SIC)
-			if err != nil || rec.SIC < 0 || rec.SIC > 9999 {
-				return nil, fmt.Errorf("submission CIK %s invalid SIC", cik)
-			}
-		}
-		forms := map[string]bool{}
-		var annualDate time.Time
-		var businessCombinationDate time.Time
-		for j, form := range s.Filings.Recent.Form {
-			if !forms[form] {
-				forms[form] = true
-				rec.RecentForms = append(rec.RecentForms, form)
-			}
-			var d time.Time
-			if len(s.Filings.Recent.FilingDate) > 0 {
-				d, err = time.Parse("2006-01-02", s.Filings.Recent.FilingDate[j])
-				if err != nil {
-					return nil, fmt.Errorf("submission CIK %s invalid filing date", cik)
-				}
-			}
-			if s.Filings.Recent.present["accessionNumber"] {
-				accession := strings.TrimSpace(s.Filings.Recent.AccessionNumber[j])
-				if accession == "" {
-					return nil, fmt.Errorf("submission CIK %s empty accession number", cik)
-				}
-				metadata := FilingMetadata{CIK: cik, Accession: accession, Form: form, FiledAt: d}
-				if s.Filings.Recent.present["items"] {
-					metadata.Items = strings.TrimSpace(s.Filings.Recent.Items[j])
-				}
-				if s.Filings.Recent.present["primaryDocument"] {
-					metadata.PrimaryDocument = strings.TrimSpace(s.Filings.Recent.PrimaryDocument[j])
-				}
-				if s.Filings.Recent.present["reportDate"] && s.Filings.Recent.ReportDate[j] != "" {
-					metadata.ReportAt, err = time.Parse("2006-01-02", s.Filings.Recent.ReportDate[j])
-					if err != nil {
-						return nil, fmt.Errorf("submission CIK %s invalid report date", cik)
-					}
-				}
-				if s.Filings.Recent.present["acceptanceDateTime"] {
-					if !secAccessionNumber.MatchString(accession) {
-						return nil, fmt.Errorf("submission CIK %s invalid accession number", cik)
-					}
-					metadata.AcceptedAt, err = time.Parse(time.RFC3339Nano, s.Filings.Recent.AcceptanceDate[j])
-					if err != nil {
-						return nil, fmt.Errorf("submission CIK %s invalid acceptance date time", cik)
-					}
-				}
-				rec.FilingMetadata = append(rec.FilingMetadata, metadata)
-			} else if s.Filings.Recent.present["acceptanceDateTime"] {
-				return nil, fmt.Errorf("submission CIK %s acceptance date time requires accession number", cik)
-			}
-			if (form == "10-K" || form == "10-K/A" || form == "20-F" || form == "40-F") && (rec.LatestAnnualForm == "" || d.After(annualDate)) {
-				rec.LatestAnnualForm = form
-				annualDate = d
-			}
-			if (form == "8-K" || form == "8-K/A") && len(s.Filings.Recent.Items) > 0 && containsItem201(s.Filings.Recent.Items[j]) {
-				rec.HasBusinessCombinationItem201 = true
-				if !d.IsZero() && (businessCombinationDate.IsZero() || d.After(businessCombinationDate)) {
-					businessCombinationDate = d
-				}
-			}
-		}
-		if !businessCombinationDate.IsZero() {
-			rec.BusinessCombinationCompletedAt = &businessCombinationDate
+		if review.rejected(cik) {
+			continue
 		}
 		if old, ok := out[cik]; ok {
 			if !reflect.DeepEqual(old, rec) {
-				return nil, fmt.Errorf("submission CIK %s conflicting duplicate archive entry", cik)
+				if err := review.reject(ctx, cik, fmt.Errorf("submission CIK %s conflicting duplicate archive entry", cik)); err != nil {
+					return nil, err
+				}
+				delete(out, cik)
 			}
 			continue
 		}
 		out[cik] = rec
+		review.accept(cik)
 	}
 	return out, nil
+}
+
+func normalizeSubmission(ctx context.Context, s submission, expectedCIK string) (SecuritySourceRecord, error) {
+	cik, err := normalizeCIK(s.CIK)
+	if err != nil {
+		return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s: invalid cik", expectedCIK)
+	}
+	if cik != expectedCIK {
+		return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s does not match filename", cik)
+	}
+	nforms := len(s.Filings.Recent.Form)
+	for name, col := range map[string][]string{"accessionNumber": s.Filings.Recent.AccessionNumber, "filingDate": s.Filings.Recent.FilingDate, "reportDate": s.Filings.Recent.ReportDate, "acceptanceDateTime": s.Filings.Recent.AcceptanceDate, "primaryDocument": s.Filings.Recent.PrimaryDocument, "items": s.Filings.Recent.Items} {
+		if s.Filings.Recent.present[name] && len(col) != nforms {
+			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s recent %s length mismatch", cik, name)
+		}
+	}
+	name := strings.TrimSpace(s.Name)
+	rec := SecuritySourceRecord{CIK: cik, CompanyName: name, SecurityName: name, SICDescription: strings.TrimSpace(s.SICDescription), StateOfIncorporation: strings.TrimSpace(s.State)}
+	if s.SIC != "" {
+		if strings.Trim(s.SIC, "0123456789") != "" {
+			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid SIC", cik)
+		}
+		rec.SIC, err = strconv.Atoi(s.SIC)
+		if err != nil || rec.SIC < 0 || rec.SIC > 9999 {
+			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid SIC", cik)
+		}
+	}
+	forms := map[string]bool{}
+	var annualDate time.Time
+	var businessCombinationDate time.Time
+	for j, form := range s.Filings.Recent.Form {
+		if err := ctx.Err(); err != nil {
+			return SecuritySourceRecord{}, err
+		}
+		if !forms[form] {
+			forms[form] = true
+			rec.RecentForms = append(rec.RecentForms, form)
+		}
+		var d time.Time
+		if len(s.Filings.Recent.FilingDate) > 0 {
+			d, err = time.Parse("2006-01-02", s.Filings.Recent.FilingDate[j])
+			if err != nil {
+				return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid filing date", cik)
+			}
+		}
+		if s.Filings.Recent.present["accessionNumber"] {
+			accession := strings.TrimSpace(s.Filings.Recent.AccessionNumber[j])
+			if accession == "" {
+				return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s empty accession number", cik)
+			}
+			metadata := FilingMetadata{CIK: cik, Accession: accession, Form: form, FiledAt: d}
+			if s.Filings.Recent.present["items"] {
+				metadata.Items = strings.TrimSpace(s.Filings.Recent.Items[j])
+			}
+			if s.Filings.Recent.present["primaryDocument"] {
+				metadata.PrimaryDocument = strings.TrimSpace(s.Filings.Recent.PrimaryDocument[j])
+			}
+			if s.Filings.Recent.present["reportDate"] && s.Filings.Recent.ReportDate[j] != "" {
+				metadata.ReportAt, err = time.Parse("2006-01-02", s.Filings.Recent.ReportDate[j])
+				if err != nil {
+					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid report date", cik)
+				}
+			}
+			if s.Filings.Recent.present["acceptanceDateTime"] {
+				if !secAccessionNumber.MatchString(accession) {
+					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid accession number", cik)
+				}
+				metadata.AcceptedAt, err = time.Parse(time.RFC3339Nano, s.Filings.Recent.AcceptanceDate[j])
+				if err != nil {
+					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid acceptance date time", cik)
+				}
+			}
+			rec.FilingMetadata = append(rec.FilingMetadata, metadata)
+		} else if s.Filings.Recent.present["acceptanceDateTime"] {
+			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s acceptance date time requires accession number", cik)
+		}
+		if (form == "10-K" || form == "10-K/A" || form == "20-F" || form == "40-F") && (rec.LatestAnnualForm == "" || d.After(annualDate)) {
+			rec.LatestAnnualForm = form
+			annualDate = d
+		}
+		if (form == "8-K" || form == "8-K/A") && len(s.Filings.Recent.Items) > 0 && containsItem201(s.Filings.Recent.Items[j]) {
+			rec.HasBusinessCombinationItem201 = true
+			if !d.IsZero() && (businessCombinationDate.IsZero() || d.After(businessCombinationDate)) {
+				businessCombinationDate = d
+			}
+		}
+	}
+	if !businessCombinationDate.IsZero() {
+		rec.BusinessCombinationCompletedAt = &businessCombinationDate
+	}
+	return rec, nil
 }
 
 var secAccessionNumber = regexp.MustCompile(`^[0-9]{10}-[0-9]{2}-[0-9]{6}$`)
@@ -436,103 +480,32 @@ func ParseSECSubmissionJSON(r io.Reader, expectedCIK string) (SecuritySourceReco
 	if err := requireJSONEOF(dec); err != nil {
 		return SecuritySourceRecord{}, err
 	}
-	cik, err := normalizeCIK(s.CIK)
-	if err != nil || cik != expectedCIK {
-		return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s does not match requested issuer", cik)
-	}
-	nforms := len(s.Filings.Recent.Form)
-	for name, col := range map[string][]string{"accessionNumber": s.Filings.Recent.AccessionNumber, "filingDate": s.Filings.Recent.FilingDate, "reportDate": s.Filings.Recent.ReportDate, "acceptanceDateTime": s.Filings.Recent.AcceptanceDate, "primaryDocument": s.Filings.Recent.PrimaryDocument, "items": s.Filings.Recent.Items} {
-		if s.Filings.Recent.present[name] && len(col) != nforms {
-			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s recent %s length mismatch", cik, name)
-		}
-	}
-	record := SecuritySourceRecord{CIK: cik, CompanyName: strings.TrimSpace(s.Name), SecurityName: strings.TrimSpace(s.Name), SICDescription: strings.TrimSpace(s.SICDescription), StateOfIncorporation: strings.TrimSpace(s.State)}
-	if s.SIC != "" {
-		if strings.Trim(s.SIC, "0123456789") != "" {
-			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid SIC", cik)
-		}
-		record.SIC, err = strconv.Atoi(s.SIC)
-		if err != nil || record.SIC < 0 || record.SIC > 9999 {
-			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid SIC", cik)
-		}
-	}
-	forms := map[string]bool{}
-	var annualDate, businessCombinationDate time.Time
-	for i, form := range s.Filings.Recent.Form {
-		if !forms[form] {
-			forms[form] = true
-			record.RecentForms = append(record.RecentForms, form)
-		}
-		var filed time.Time
-		if len(s.Filings.Recent.FilingDate) > 0 {
-			filed, err = time.Parse("2006-01-02", s.Filings.Recent.FilingDate[i])
-			if err != nil {
-				return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid filing date", cik)
-			}
-		}
-		if s.Filings.Recent.present["accessionNumber"] {
-			accession := strings.TrimSpace(s.Filings.Recent.AccessionNumber[i])
-			if accession == "" {
-				return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s empty accession number", cik)
-			}
-			metadata := FilingMetadata{CIK: cik, Accession: accession, Form: form, FiledAt: filed}
-			if s.Filings.Recent.present["items"] {
-				metadata.Items = strings.TrimSpace(s.Filings.Recent.Items[i])
-			}
-			if s.Filings.Recent.present["primaryDocument"] {
-				metadata.PrimaryDocument = strings.TrimSpace(s.Filings.Recent.PrimaryDocument[i])
-			}
-			if s.Filings.Recent.present["reportDate"] && s.Filings.Recent.ReportDate[i] != "" {
-				metadata.ReportAt, err = time.Parse("2006-01-02", s.Filings.Recent.ReportDate[i])
-				if err != nil {
-					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid report date", cik)
-				}
-			}
-			if s.Filings.Recent.present["acceptanceDateTime"] {
-				if !secAccessionNumber.MatchString(accession) {
-					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid accession number", cik)
-				}
-				metadata.AcceptedAt, err = time.Parse(time.RFC3339Nano, s.Filings.Recent.AcceptanceDate[i])
-				if err != nil {
-					return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s invalid acceptance date time", cik)
-				}
-			}
-			record.FilingMetadata = append(record.FilingMetadata, metadata)
-		} else if s.Filings.Recent.present["acceptanceDateTime"] {
-			return SecuritySourceRecord{}, fmt.Errorf("submission CIK %s acceptance date time requires accession number", cik)
-		}
-		if (form == "10-K" || form == "10-K/A" || form == "20-F" || form == "40-F") && (record.LatestAnnualForm == "" || filed.After(annualDate)) {
-			record.LatestAnnualForm, annualDate = form, filed
-		}
-		if (form == "8-K" || form == "8-K/A") && len(s.Filings.Recent.Items) > 0 && containsItem201(s.Filings.Recent.Items[i]) {
-			record.HasBusinessCombinationItem201 = true
-			if !filed.IsZero() && (businessCombinationDate.IsZero() || filed.After(businessCombinationDate)) {
-				businessCombinationDate = filed
-			}
-		}
-	}
-	if !businessCombinationDate.IsZero() {
-		record.BusinessCombinationCompletedAt = &businessCombinationDate
-	}
-	return record, nil
+	return normalizeSubmission(context.Background(), s, expectedCIK)
 }
 
 func ParseSECCompanyFactsZIP(z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits) ([]ShareFact, error) {
-	if err := validateParseLimits(limits); err != nil {
+	return parseSECCompanyFactsZIP(context.Background(), z, allowed, limits)
+}
+
+func parseSECCompanyFactsZIP(ctx context.Context, z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits) ([]ShareFact, error) {
+	if err := validateParseLimits(z, limits); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var out []ShareFact
 	entriesByCIK := map[string][]ShareFact{}
 	var total int64
-	for i, f := range z.File {
+	for _, f := range z.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if f.FileInfo().IsDir() {
 			if !safeZIPName(f.Name) {
 				return nil, fmt.Errorf("invalid SEC companyfacts ZIP directory %q", f.Name)
 			}
 			continue
-		}
-		if limits.MaxEntries > 0 && i >= limits.MaxEntries {
-			return nil, fmt.Errorf("ZIP entry count exceeds limit")
 		}
 		m := secZIPName.FindStringSubmatch(f.Name)
 		if m == nil {
@@ -548,7 +521,7 @@ func ParseSECCompanyFactsZIP(z *zip.Reader, allowed map[string]struct{}, limits 
 			return nil, err
 		}
 		var doc companyFactsDocument
-		n, err := decodeZIPJSON(f, limits.MaxEntryBytes, &doc, true)
+		n, err := decodeZIPJSON(ctx, f, limits.MaxEntryBytes, &doc, true)
 		if err != nil {
 			return nil, fmt.Errorf("companyfacts CIK %s: %w", m[1], err)
 		}
@@ -560,49 +533,10 @@ func ParseSECCompanyFactsZIP(z *zip.Reader, allowed map[string]struct{}, limits 
 		if err != nil || cik != m[1] {
 			continue
 		}
-		var entryFacts []ShareFact
-		entrySeen := map[string]ShareFact{}
-		for _, spec := range []struct {
-			ns, concept string
-			data        companyFactsConcept
-		}{{"dei", "EntityCommonStockSharesOutstanding", doc.Facts.DEI.EntityCommonStockSharesOutstanding}, {"us-gaap", "CommonStockSharesOutstanding", doc.Facts.USGAAP.CommonStockSharesOutstanding}} {
-			concept := spec.data
-			for unit, facts := range concept.Units {
-				if unit != "shares" {
-					return nil, fmt.Errorf("companyfacts %s/%s:%s: invalid unit %q", cik, spec.ns, spec.concept, unit)
-				}
-				for _, x := range facts {
-					context := cik + "/" + spec.ns + ":" + spec.concept
-					shares, err := parseShares(x.Val)
-					if err != nil {
-						continue
-					}
-					instant, err := time.Parse("2006-01-02", x.End)
-					if err != nil {
-						return nil, fmt.Errorf("companyfacts %s: invalid end date", context)
-					}
-					filed, err := time.Parse("2006-01-02", x.Filed)
-					if err != nil {
-						return nil, fmt.Errorf("companyfacts %s: invalid filed date", context)
-					}
-					key := cik + "|" + spec.ns + ":" + spec.concept + "|" + x.End + "|" + x.Accn
-					source := "https://data.sec.gov/api/xbrl/companyfacts/CIK" + cik + ".json"
-					if x.Accn != "" {
-						source = "https://www.sec.gov/Archives/edgar/data/" + strings.TrimLeft(cik, "0") + "/" + strings.ReplaceAll(x.Accn, "-", "") + "/"
-					}
-					fact := ShareFact{CIK: cik, Concept: spec.ns + ":" + spec.concept, Unit: "shares", Form: x.Form, Accession: x.Accn, Instant: instant, FiledAt: filed, Shares: shares, SourceURL: source}
-					if old, ok := entrySeen[key]; ok {
-						if old != fact {
-							return nil, fmt.Errorf("companyfacts %s conflicting duplicate fact", context)
-						}
-						continue
-					}
-					entrySeen[key] = fact
-					entryFacts = append(entryFacts, fact)
-				}
-			}
+		entryFacts, err := extractSECShareFacts(cik, doc.Facts.DEI.EntityCommonStockSharesOutstanding, doc.Facts.USGAAP.CommonStockSharesOutstanding)
+		if err != nil {
+			return nil, err
 		}
-		sortShareFacts(entryFacts)
 		if old, ok := entriesByCIK[cik]; ok {
 			if !reflect.DeepEqual(old, entryFacts) {
 				return nil, fmt.Errorf("companyfacts CIK %s conflicting duplicate archive entry", cik)
@@ -614,6 +548,53 @@ func ParseSECCompanyFactsZIP(z *zip.Reader, allowed map[string]struct{}, limits 
 	}
 	sortShareFacts(out)
 	return out, nil
+}
+
+func extractSECShareFacts(cik string, dei, usGAAP companyFactsConcept) ([]ShareFact, error) {
+	var entryFacts []ShareFact
+	entrySeen := map[string]ShareFact{}
+	for _, spec := range []struct {
+		ns, concept string
+		data        companyFactsConcept
+	}{{"dei", "EntityCommonStockSharesOutstanding", dei}, {"us-gaap", "CommonStockSharesOutstanding", usGAAP}} {
+		concept := spec.data
+		for unit, facts := range concept.Units {
+			if unit != "shares" {
+				return nil, fmt.Errorf("companyfacts %s/%s:%s: invalid unit %q", cik, spec.ns, spec.concept, unit)
+			}
+			for _, x := range facts {
+				context := cik + "/" + spec.ns + ":" + spec.concept
+				shares, err := parseShares(x.Val)
+				if err != nil {
+					continue
+				}
+				instant, err := time.Parse("2006-01-02", x.End)
+				if err != nil {
+					return nil, fmt.Errorf("companyfacts %s: invalid end date", context)
+				}
+				filed, err := time.Parse("2006-01-02", x.Filed)
+				if err != nil {
+					return nil, fmt.Errorf("companyfacts %s: invalid filed date", context)
+				}
+				key := cik + "|" + spec.ns + ":" + spec.concept + "|" + x.End + "|" + x.Accn
+				source := "https://data.sec.gov/api/xbrl/companyfacts/CIK" + cik + ".json"
+				if x.Accn != "" {
+					source = "https://www.sec.gov/Archives/edgar/data/" + strings.TrimLeft(cik, "0") + "/" + strings.ReplaceAll(x.Accn, "-", "") + "/"
+				}
+				fact := ShareFact{CIK: cik, Concept: spec.ns + ":" + spec.concept, Unit: "shares", Form: x.Form, Accession: x.Accn, Instant: instant, FiledAt: filed, Shares: shares, SourceURL: source}
+				if old, ok := entrySeen[key]; ok {
+					if old != fact {
+						return nil, fmt.Errorf("companyfacts %s conflicting duplicate fact", context)
+					}
+					continue
+				}
+				entrySeen[key] = fact
+				entryFacts = append(entryFacts, fact)
+			}
+		}
+	}
+	sortShareFacts(entryFacts)
+	return entryFacts, nil
 }
 
 type companyFactsFact struct {
@@ -654,47 +635,11 @@ func ParseSECCompanyFactsSharesJSON(r io.Reader, expectedCIK string) ([]ShareFac
 	if err != nil || cik != expectedCIK {
 		return nil, fmt.Errorf("companyfacts CIK %s does not match requested issuer", cik)
 	}
-	seen := map[string]ShareFact{}
-	for _, spec := range []struct {
-		ns, concept string
-		data        companyFactsConcept
-	}{{"dei", "EntityCommonStockSharesOutstanding", doc.Facts.DEI.EntityCommonStockSharesOutstanding}, {"us-gaap", "CommonStockSharesOutstanding", doc.Facts.USGAAP.CommonStockSharesOutstanding}} {
-		for unit, facts := range spec.data.Units {
-			if unit != "shares" {
-				return nil, fmt.Errorf("companyfacts %s/%s:%s: invalid unit %q", cik, spec.ns, spec.concept, unit)
-			}
-			for _, item := range facts {
-				shares, err := parseShares(item.Val)
-				if err != nil {
-					continue
-				}
-				instant, err := time.Parse("2006-01-02", item.End)
-				if err != nil {
-					return nil, fmt.Errorf("companyfacts %s: invalid end date", cik)
-				}
-				filed, err := time.Parse("2006-01-02", item.Filed)
-				if err != nil {
-					return nil, fmt.Errorf("companyfacts %s: invalid filed date", cik)
-				}
-				key := cik + "|" + spec.ns + ":" + spec.concept + "|" + item.End + "|" + item.Accn
-				source := "https://data.sec.gov/api/xbrl/companyfacts/CIK" + cik + ".json"
-				if item.Accn != "" {
-					source = "https://www.sec.gov/Archives/edgar/data/" + strings.TrimLeft(cik, "0") + "/" + strings.ReplaceAll(item.Accn, "-", "") + "/"
-				}
-				fact := ShareFact{CIK: cik, Concept: spec.ns + ":" + spec.concept, Unit: "shares", Form: item.Form, Accession: item.Accn, Instant: instant, FiledAt: filed, Shares: shares, SourceURL: source}
-				if old, ok := seen[key]; ok && old != fact {
-					return nil, fmt.Errorf("companyfacts %s conflicting duplicate fact", cik)
-				}
-				seen[key] = fact
-			}
-		}
+	rows, err := extractSECShareFacts(cik, doc.Facts.DEI.EntityCommonStockSharesOutstanding, doc.Facts.USGAAP.CommonStockSharesOutstanding)
+	if err == nil && rows == nil {
+		rows = []ShareFact{}
 	}
-	result := make([]ShareFact, 0, len(seen))
-	for _, item := range seen {
-		result = append(result, item)
-	}
-	sortShareFacts(result)
-	return result, nil
+	return rows, err
 }
 
 func sortShareFacts(facts []ShareFact) {
@@ -718,20 +663,27 @@ func parseShares(n json.Number) (int64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("missing value")
 	}
+	if value, err := strconv.ParseInt(s, 10, 64); err == nil && value >= 0 {
+		return value, nil
+	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() || r.Sign() < 0 || !r.Num().IsInt64() {
 		return 0, fmt.Errorf("value must be an integral nonnegative int64")
 	}
 	return r.Num().Int64(), nil
 }
-func validateParseLimits(l ZIPParseLimits) error {
+func validateParseLimits(z *zip.Reader, l ZIPParseLimits) error {
 	if l.MaxEntryBytes <= 0 || l.MaxTotalBytes <= 0 {
 		return fmt.Errorf("ZIP decoded byte limits must be positive")
+	}
+	if l.MaxEntries > 0 && len(z.File) > l.MaxEntries {
+		return fmt.Errorf("ZIP entry count exceeds limit: archive contains %d entries, maximum is %d", len(z.File), l.MaxEntries)
 	}
 	return nil
 }
 
 type countingLimitReader struct {
+	ctx       context.Context
 	r         io.Reader
 	remaining int64
 	read      int64
@@ -739,6 +691,9 @@ type countingLimitReader struct {
 }
 
 func (r *countingLimitReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -759,13 +714,13 @@ func (r *countingLimitReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func decodeZIPJSON(f *zip.File, max int64, dst any, useNumber bool) (int64, error) {
+func decodeZIPJSON(ctx context.Context, f *zip.File, max int64, dst any, useNumber bool) (int64, error) {
 	r, err := f.Open()
 	if err != nil {
 		return 0, err
 	}
 	defer r.Close()
-	lr := &countingLimitReader{r: r, remaining: max, name: f.Name}
+	lr := &countingLimitReader{ctx: ctx, r: r, remaining: max, name: f.Name}
 	dec := json.NewDecoder(lr)
 	if useNumber {
 		dec.UseNumber()
@@ -813,33 +768,42 @@ func (s SECBulkSource) Load(ctx context.Context) ([]SecuritySourceRecord, Source
 	if s.TickerURL == "" || s.SubmissionsURL == "" {
 		return nil, SourceVersion{}, fmt.Errorf("SEC metadata URLs are required")
 	}
-	a, err := s.Downloader.DownloadWithCacheTTL(ctx, s.TickerURL, "company_tickers_exchange.json", nil, s.CacheTTL)
+	a, err := s.Downloader.openVersionedDownload(ctx, s.TickerURL, "company_tickers_exchange.json", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	b, err := s.Downloader.DownloadWithCacheTTL(ctx, s.SubmissionsURL, "submissions.zip", nil, s.CacheTTL)
+	defer a.file.Close()
+	mappings, err := ParseSECTickerExchange(io.NewSectionReader(a.file, 0, a.Size))
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	f, err := os.Open(a.Path)
+	b, err := s.Downloader.openVersionedDownload(ctx, s.SubmissionsURL, "submissions.zip", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	mappings, err := ParseSECTickerExchange(f)
-	f.Close()
+	defer b.file.Close()
+	z, err := s.openBulkZIP(ctx, b)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	z, err := OpenSafeZIP(b.Path, limitEntries(s.Limits), s.Limits.MaxTotalBytes)
+	allowed := make(map[string]struct{}, len(mappings))
+	for _, mapping := range mappings {
+		allowed[mapping.CIK] = struct{}{}
+	}
+	review := newSECArchiveReview(s.QualityDB)
+	meta, err := parseSECSubmissionsWithReview(ctx, z, allowed, s.Limits, review)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	meta, err := ParseSECSubmissionsZIP(&z.Reader, s.Limits)
-	z.Close()
-	if err != nil {
+	version := bulkVersion("sec-bulk", a, b)
+	if err := review.persist(ctx, s.QualityDB, "sec_submissions", version.SHA256); err != nil {
 		return nil, SourceVersion{}, err
 	}
+	available := mappings[:0]
 	for i := range mappings {
+		if review.rejected(mappings[i].CIK) {
+			continue
+		}
 		if x, ok := meta[mappings[i].CIK]; ok {
 			ticker, exchange, companyName, securityName := mappings[i].Ticker, mappings[i].Exchange, mappings[i].CompanyName, mappings[i].SecurityName
 			mappings[i] = x
@@ -852,8 +816,9 @@ func (s SECBulkSource) Load(ctx context.Context) ([]SecuritySourceRecord, Source
 				mappings[i].SecurityName = securityName
 			}
 		}
+		available = append(available, mappings[i])
 	}
-	return mappings, bulkVersion("sec-bulk", a, b), nil
+	return available, version, nil
 }
 
 // LoadTickerMappings loads SEC's compact ticker/CIK directory.  It is used by
@@ -866,21 +831,14 @@ func (s SECBulkSource) LoadTickerMappings(ctx context.Context) ([]SecuritySource
 	if strings.TrimSpace(s.TickerURL) == "" {
 		return nil, SourceVersion{}, fmt.Errorf("SEC ticker URL is required")
 	}
-	download, err := s.Downloader.DownloadWithCacheTTL(ctx, s.TickerURL, "company_tickers_exchange.json", nil, s.CacheTTL)
+	download, err := s.Downloader.openVersionedDownload(ctx, s.TickerURL, "company_tickers_exchange.json", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	file, err := os.Open(download.Path)
+	defer download.file.Close()
+	records, err := ParseSECTickerExchange(io.NewSectionReader(download.file, 0, download.Size))
 	if err != nil {
 		return nil, SourceVersion{}, err
-	}
-	records, parseErr := ParseSECTickerExchange(file)
-	closeErr := file.Close()
-	if parseErr != nil {
-		return nil, SourceVersion{}, parseErr
-	}
-	if closeErr != nil {
-		return nil, SourceVersion{}, closeErr
 	}
 	return records, bulkVersion("sec-ticker-exchange", download), nil
 }
@@ -1046,29 +1004,29 @@ func (s SECBulkSource) LoadLatestShares(ctx context.Context, allowed map[string]
 	if s.CompanyFactsURL == "" || s.SubmissionsURL == "" {
 		return nil, SourceVersion{}, fmt.Errorf("SEC companyfacts and submissions URLs are required")
 	}
-	c, err := s.Downloader.DownloadWithCacheTTL(ctx, s.CompanyFactsURL, "companyfacts.zip", nil, s.CacheTTL)
+	c, err := s.Downloader.openVersionedDownload(ctx, s.CompanyFactsURL, "companyfacts.zip", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	z, err := OpenSafeZIP(c.Path, limitEntries(s.Limits), s.Limits.MaxTotalBytes)
+	defer c.file.Close()
+	z, err := s.openBulkZIP(ctx, c)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	facts, err := ParseSECCompanyFactsZIP(&z.Reader, allowed, s.Limits)
-	z.Close()
+	facts, err := parseSECCompanyFactsZIP(ctx, z, allowed, s.Limits)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	submissions, err := s.Downloader.DownloadWithCacheTTL(ctx, s.SubmissionsURL, "submissions.zip", nil, s.CacheTTL)
+	submissions, err := s.Downloader.openVersionedDownload(ctx, s.SubmissionsURL, "submissions.zip", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	metadataZIP, err := OpenSafeZIP(submissions.Path, limitEntries(s.Limits), s.Limits.MaxTotalBytes)
+	defer submissions.file.Close()
+	metadataZIP, err := s.openBulkZIP(ctx, submissions)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	records, err := ParseSECSubmissionsZIP(&metadataZIP.Reader, s.Limits)
-	metadataZIP.Close()
+	records, err := parseSECSubmissionsZIP(ctx, metadataZIP, allowed, s.Limits)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
@@ -1094,21 +1052,21 @@ func (s SECBulkSource) LoadSecurityFundamentals(ctx context.Context, allowed map
 	if s.CompanyFactsURL == "" {
 		return SecurityFundamentals{}, fmt.Errorf("SEC companyfacts URL is required")
 	}
-	download, err := s.Downloader.DownloadWithCacheTTL(ctx, s.CompanyFactsURL, "companyfacts.zip", nil, s.CacheTTL)
+	download, err := s.Downloader.openVersionedDownload(ctx, s.CompanyFactsURL, "companyfacts.zip", s.CacheTTL)
 	if err != nil {
 		return SecurityFundamentals{}, err
 	}
-	archive, err := OpenSafeZIP(download.Path, limitEntries(s.Limits), s.Limits.MaxTotalBytes)
+	defer download.file.Close()
+	archive, err := s.openBulkZIP(ctx, download)
 	if err != nil {
 		return SecurityFundamentals{}, err
 	}
-	defer archive.Close()
-	shares, err := ParseSECCompanyFactsZIP(&archive.Reader, allowed, s.Limits)
+	review := newSECArchiveReview(s.QualityDB)
+	financials, shares, err := parseSECFinancialFactsAndSharesZIP(ctx, archive, allowed, s.Limits, true, review)
 	if err != nil {
 		return SecurityFundamentals{}, err
 	}
-	financials, err := ParseSECFinancialFactsZIP(&archive.Reader, allowed, s.Limits)
-	if err != nil {
+	if err := review.persist(ctx, s.QualityDB, "sec_companyfacts", download.SHA256); err != nil {
 		return SecurityFundamentals{}, err
 	}
 	metadata := make([]FilingMetadata, 0)
@@ -1157,16 +1115,16 @@ func (s SECBulkSource) LoadFinancialFacts(ctx context.Context, allowed map[strin
 	if s.CompanyFactsURL == "" {
 		return nil, SourceVersion{}, fmt.Errorf("SEC companyfacts URL is required")
 	}
-	c, err := s.Downloader.DownloadWithCacheTTL(ctx, s.CompanyFactsURL, "companyfacts.zip", nil, s.CacheTTL)
+	c, err := s.Downloader.openVersionedDownload(ctx, s.CompanyFactsURL, "companyfacts.zip", s.CacheTTL)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	z, err := OpenSafeZIP(c.Path, limitEntries(s.Limits), s.Limits.MaxTotalBytes)
+	defer c.file.Close()
+	z, err := s.openBulkZIP(ctx, c)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
-	facts, err := ParseSECFinancialFactsZIP(&z.Reader, allowed, s.Limits)
-	z.Close()
+	facts, err := parseSECFinancialFactsZIP(ctx, z, allowed, s.Limits)
 	if err != nil {
 		return nil, SourceVersion{}, err
 	}
@@ -1216,6 +1174,29 @@ func (s SECBulkSource) LoadIncrementalFinancialFacts(ctx context.Context, allowe
 	sortFinancialFacts(all)
 	digest := hex.EncodeToString(h.Sum(nil))
 	return all, SourceVersion{Source: "sec-companyfacts-incremental", Version: digest + "+" + FinancialParserVersion, SHA256: digest, EffectiveAt: time.Now().UTC()}, nil
+}
+
+func (s SECBulkSource) openBulkZIP(ctx context.Context, download DownloadResult) (*zip.Reader, error) {
+	reader, err := zip.NewReader(zipContextReaderAt{ctx: ctx, file: download.file}, download.Size)
+	if err != nil {
+		return nil, fmt.Errorf("open ZIP archive: %w", err)
+	}
+	if err := validateSafeZIP(ctx, reader, limitEntries(s.Limits), s.Limits.MaxTotalBytes); err != nil {
+		return nil, err
+	}
+	return reader, nil
+}
+
+type zipContextReaderAt struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (r zipContextReaderAt) ReadAt(buffer []byte, offset int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.file.ReadAt(buffer, offset)
 }
 
 func limitEntries(l ZIPParseLimits) int {

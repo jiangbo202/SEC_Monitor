@@ -67,8 +67,6 @@ func (e *aiProviderHTTPError) Error() string {
 	return fmt.Sprintf("AI provider returned HTTP %d: %s", e.StatusCode, SanitizeSensitiveError(strings.TrimSpace(e.Body)))
 }
 
-func structuredAIAnalysisSystemPrompt() string { return aiAnalysisStructuredSystemPrompt }
-
 func aiAnalysisKey(record model.AIAnalysis) string {
 	encoded, _ := json.Marshal(struct {
 		Scope, SourceID, ProviderID, Model, PromptVersion, SystemPrompt, UserPrompt, InputSHA256, SchemaVersion string

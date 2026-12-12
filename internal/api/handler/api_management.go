@@ -12,11 +12,7 @@ import (
 func (h *AppHandler) GetFutuCredentials(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	view, err := h.APIManagement.Futu.Credentials(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, view)
+	respond(c, view, err)
 }
 func (h *AppHandler) SaveFutuCredentials(c *gin.Context) {
 	var in service.FutuCredentialsInput
@@ -34,11 +30,7 @@ func (h *AppHandler) SaveFutuCredentials(c *gin.Context) {
 
 func (h *AppHandler) GetAPIManagementOverview(c *gin.Context) {
 	result, err := h.APIManagement.Overview(c.Request.Context(), c.Query("provider"), c.Query("ticker"), c.Query("failures_only") == "true")
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 func (h *AppHandler) UpdateAPIModule(c *gin.Context) {
 	var in service.APIModuleInput

@@ -2,16 +2,83 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"sec_monitor/internal/discovery"
 )
+
+const candidateReadTTL = 15 * time.Second
+
+type candidatePageCache struct {
+	mu       sync.Mutex
+	revision uint64
+	pages    map[string]cachedCandidatePage
+}
+
+type cachedCandidatePage struct {
+	body []byte
+	at   time.Time
+}
+
+func (h *AppHandler) renderCandidatePage(c *gin.Context, filter discovery.CandidateScoreQuery) {
+	ctx := c.Request.Context()
+	h.InitializeReadCaches()
+	revision := h.candidateSummary.revision.Load()
+	key := ""
+	// Read the pointer even on a cache hit so a batch published by the CLI is
+	// immediately visible. Pin a miss to that same batch when filling the cache.
+	if h.DiscoveryDB != nil {
+		var pointer discovery.CurrentBatchPointer
+		if err := h.DiscoveryDB.WithContext(ctx).First(&pointer, "kind = ?", discovery.BatchKindPrescreen).Error; err == nil {
+			filter.BatchID = pointer.BatchID
+			if encoded, err := json.Marshal(filter); err == nil {
+				key = string(encoded)
+			}
+		}
+	}
+	cache := &h.candidatePages
+	if key != "" {
+		cache.mu.Lock()
+		entry := cache.pages[key]
+		hit := cache.revision == revision && h.candidateSummary.revision.Load() == revision && time.Since(entry.at) < candidateReadTTL
+		cache.mu.Unlock()
+		if hit {
+			c.Header("X-Candidate-Page-Cache", "hit")
+			c.Data(http.StatusOK, "application/json; charset=utf-8", entry.body)
+			return
+		}
+	}
+	result, err := discovery.ListCandidateScores(ctx, h.DiscoveryDB, filter)
+	if err != nil {
+		Error(c, err)
+		return
+	}
+	body, encodeErr := json.Marshal(gin.H{"code": 0, "message": "ok", "data": result})
+	if key == "" || encodeErr != nil || len(body) > 512<<10 {
+		OK(c, result)
+		return
+	}
+	cache.mu.Lock()
+	if h.candidateSummary.revision.Load() == revision {
+		if cache.revision != revision || len(cache.pages) >= 16 || cache.pages == nil {
+			cache.pages = make(map[string]cachedCandidatePage)
+			cache.revision = revision
+		}
+		cache.pages[key] = cachedCandidatePage{body: body, at: time.Now()}
+	}
+	cache.mu.Unlock()
+	c.Header("X-Candidate-Page-Cache", "miss")
+	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
 
 // This cache serves GET consumers only. Research allocation writes retain the
 // uncached server gate. Any ORM/SQL mutation invalidates shared evidence after
@@ -72,7 +139,7 @@ func (h *AppHandler) readCandidateSummary(ctx context.Context) (candidateSummary
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	revision := cache.revision.Load()
-	if !cache.at.IsZero() && cache.builtRevision == revision && time.Since(cache.at) < 15*time.Second {
+	if !cache.at.IsZero() && cache.builtRevision == revision && time.Since(cache.at) < candidateReadTTL {
 		value := cache.value
 		// Server-Timing reports work performed by this request, not the cost
 		// of building a snapshot during an earlier request.

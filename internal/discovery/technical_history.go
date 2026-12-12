@@ -415,16 +415,6 @@ func technicalHistoryRecordsForListings(records []PriceRecord, listings []Listin
 	return filtered, missing
 }
 
-func technicalHistoryTickerList(listings []Listing) string {
-	tickers := make([]string, 0, len(listings))
-	for _, listing := range listings {
-		if ticker := strings.ToUpper(strings.TrimSpace(listing.Ticker)); ticker != "" {
-			tickers = append(tickers, ticker)
-		}
-	}
-	return strings.Join(tickers, "、")
-}
-
 func loadBenchmarkHistoryReadiness(ctx context.Context, db *gorm.DB, ticker string, required int, expectedDate string) (benchmarkHistoryReadiness, error) {
 	result := benchmarkHistoryReadiness{Status: "missing", Required: required}
 	var rows []PriceSnapshot

@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -100,95 +101,121 @@ var financialConceptsV1 = []financialConceptSpec{
 }
 
 func ParseSECFinancialFactsZIP(z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits) ([]FinancialFact, error) {
-	if err := validateParseLimits(limits); err != nil {
-		return nil, err
+	return parseSECFinancialFactsZIP(context.Background(), z, allowed, limits)
+}
+
+func parseSECFinancialFactsZIP(ctx context.Context, z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits) ([]FinancialFact, error) {
+	financials, _, err := parseSECFinancialFactsAndSharesZIP(ctx, z, allowed, limits, false, nil)
+	return financials, err
+}
+
+func parseSECFinancialFactsAndSharesZIP(ctx context.Context, z *zip.Reader, allowed map[string]struct{}, limits ZIPParseLimits, withShares bool, review *secArchiveReview) ([]FinancialFact, []ShareFact, error) {
+	if err := validateParseLimits(z, limits); err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	specs := financialSpecsByConcept()
 	out := []FinancialFact{}
-	entriesByCIK := map[string][]FinancialFact{}
+	entriesByCIK := map[string]issuerFacts{}
+	var shares []ShareFact
 	var total int64
-	for i, f := range z.File {
+	for _, f := range z.File {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if f.FileInfo().IsDir() {
 			if !safeZIPName(f.Name) {
-				return nil, fmt.Errorf("invalid SEC companyfacts ZIP directory %q", f.Name)
+				return nil, nil, fmt.Errorf("invalid SEC companyfacts ZIP directory %q", f.Name)
 			}
 			continue
 		}
-		if limits.MaxEntries > 0 && i >= limits.MaxEntries {
-			return nil, fmt.Errorf("ZIP entry count exceeds limit")
-		}
 		m := secZIPName.FindStringSubmatch(f.Name)
 		if m == nil {
-			return nil, fmt.Errorf("invalid SEC companyfacts ZIP entry %q", f.Name)
+			return nil, nil, fmt.Errorf("invalid SEC companyfacts ZIP entry %q", f.Name)
+		}
+		if withShares && !validCIK(m[1]) {
+			return nil, nil, fmt.Errorf("invalid SEC companyfacts CIK in entry %q", f.Name)
 		}
 		if _, ok := allowed[m[1]]; !ok {
 			continue
 		}
 		if err := checkDeclaredZIPSize(f, limits.MaxEntryBytes, limits.MaxTotalBytes-total); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		cik := m[1]
+		if review.rejected(cik) {
+			continue
 		}
 		var doc companyFinancialFactsDocument
-		n, err := decodeZIPJSON(f, limits.MaxEntryBytes, &doc, true)
-		if err != nil {
-			return nil, fmt.Errorf("companyfacts CIK %s: %w", m[1], err)
-		}
+		n, err := decodeZIPJSON(ctx, f, limits.MaxEntryBytes, &doc, true)
 		if n > limits.MaxTotalBytes-total {
-			return nil, fmt.Errorf("ZIP aggregate decoded bytes exceed limit")
+			return nil, nil, fmt.Errorf("ZIP aggregate decoded bytes exceed limit")
 		}
 		total += n
+		if err != nil {
+			if err := review.reject(ctx, cik, fmt.Errorf("companyfacts CIK %s: %w", cik, err)); err != nil {
+				return nil, nil, err
+			}
+			delete(entriesByCIK, cik)
+			continue
+		}
 		if len(doc.CIK) == 0 && len(doc.Facts) == 0 {
 			continue
 		}
-		cik := m[1]
-		if len(doc.CIK) != 0 {
-			normalized, err := normalizeCIK(doc.CIK)
-			if err != nil || normalized != m[1] {
-				return nil, fmt.Errorf("companyfacts CIK %s invalid cik", m[1])
+		entry, err := normalizeZIPCompanyFacts(cik, doc, specs, withShares)
+		if err != nil {
+			if err := review.reject(ctx, cik, err); err != nil {
+				return nil, nil, err
 			}
-			cik = normalized
+			delete(entriesByCIK, cik)
+			continue
 		}
-		entryFacts := []FinancialFact{}
-		seen := map[string]FinancialFact{}
-		for namespace, concepts := range doc.Facts {
-			for conceptName, concept := range concepts {
-				spec, ok := specs[namespace+":"+conceptName]
-				if !ok {
-					continue
-				}
-				for unit, facts := range concept.Units {
-					if unit != spec.Unit {
-						continue
-					}
-					for _, x := range facts {
-						fact, err := financialFactFromCompanyFact(cik, namespace, conceptName, spec, x)
-						if err != nil {
-							continue
-						}
-						key := strings.Join([]string{fact.CIK, fact.Concept, fact.PeriodStart.Format(time.DateOnly), fact.PeriodEnd.Format(time.DateOnly), fact.Accession}, "|")
-						if old, ok := seen[key]; ok {
-							if old != fact {
-								return nil, fmt.Errorf("companyfacts %s conflicting duplicate financial fact", fact.Concept)
-							}
-							continue
-						}
-						seen[key] = fact
-						entryFacts = append(entryFacts, fact)
-					}
-				}
-			}
-		}
-		sortFinancialFacts(entryFacts)
 		if old, ok := entriesByCIK[cik]; ok {
-			if !reflect.DeepEqual(old, entryFacts) {
-				return nil, fmt.Errorf("companyfacts CIK %s conflicting duplicate archive entry", cik)
+			if !reflect.DeepEqual(old, entry) {
+				if err := review.reject(ctx, cik, fmt.Errorf("companyfacts CIK %s conflicting duplicate archive entry", cik)); err != nil {
+					return nil, nil, err
+				}
+				delete(entriesByCIK, cik)
 			}
 			continue
 		}
-		entriesByCIK[cik] = entryFacts
-		out = append(out, entryFacts...)
+		entriesByCIK[cik] = entry
+		review.accept(cik)
+	}
+	for _, entry := range entriesByCIK {
+		out = append(out, entry.financials...)
+		shares = append(shares, entry.shares...)
 	}
 	sortFinancialFacts(out)
-	return out, nil
+	sortShareFacts(shares)
+	return out, shares, nil
+}
+
+type issuerFacts struct {
+	financials []FinancialFact
+	shares     []ShareFact
+}
+
+func normalizeZIPCompanyFacts(cik string, doc companyFinancialFactsDocument, specs map[string]financialConceptSpec, withShares bool) (issuerFacts, error) {
+	if len(doc.CIK) != 0 {
+		normalized, err := normalizeCIK(doc.CIK)
+		if err != nil || normalized != cik {
+			return issuerFacts{}, fmt.Errorf("companyfacts CIK %s invalid cik", cik)
+		}
+	}
+	financials, err := extractFinancialFacts(cik, doc.Facts, specs)
+	if err != nil {
+		return issuerFacts{}, err
+	}
+	facts := issuerFacts{financials: financials}
+	if withShares && len(doc.CIK) != 0 {
+		facts.shares, err = extractSECShareFacts(cik,
+			doc.Facts["dei"]["EntityCommonStockSharesOutstanding"],
+			doc.Facts["us-gaap"]["CommonStockSharesOutstanding"])
+	}
+	return facts, err
 }
 
 type companyFinancialFactsDocument struct {
@@ -225,10 +252,13 @@ func ParseSECFinancialFactsJSON(reader io.Reader, expectedCIK string) ([]Financi
 	if err != nil || cik != expectedCIK {
 		return nil, fmt.Errorf("companyfacts CIK %s invalid cik", expectedCIK)
 	}
-	specs := financialSpecsByConcept()
+	return extractFinancialFacts(cik, doc.Facts, financialSpecsByConcept())
+}
+
+func extractFinancialFacts(cik string, documents map[string]map[string]companyFactsConcept, specs map[string]financialConceptSpec) ([]FinancialFact, error) {
+	entryFacts := []FinancialFact{}
 	seen := map[string]FinancialFact{}
-	out := []FinancialFact{}
-	for namespace, concepts := range doc.Facts {
+	for namespace, concepts := range documents {
 		for conceptName, concept := range concepts {
 			spec, ok := specs[namespace+":"+conceptName]
 			if !ok {
@@ -239,25 +269,25 @@ func ParseSECFinancialFactsJSON(reader io.Reader, expectedCIK string) ([]Financi
 					continue
 				}
 				for _, x := range facts {
-					fact, parseErr := financialFactFromCompanyFact(cik, namespace, conceptName, spec, x)
-					if parseErr != nil {
+					fact, err := financialFactFromCompanyFact(cik, namespace, conceptName, spec, x)
+					if err != nil {
 						continue
 					}
 					key := strings.Join([]string{fact.CIK, fact.Concept, fact.PeriodStart.Format(time.DateOnly), fact.PeriodEnd.Format(time.DateOnly), fact.Accession}, "|")
-					if old, exists := seen[key]; exists {
+					if old, ok := seen[key]; ok {
 						if old != fact {
 							return nil, fmt.Errorf("companyfacts %s conflicting duplicate financial fact", fact.Concept)
 						}
 						continue
 					}
 					seen[key] = fact
-					out = append(out, fact)
+					entryFacts = append(entryFacts, fact)
 				}
 			}
 		}
 	}
-	sortFinancialFacts(out)
-	return out, nil
+	sortFinancialFacts(entryFacts)
+	return entryFacts, nil
 }
 
 func financialFactFromCompanyFact(cik, namespace, conceptName string, spec financialConceptSpec, x companyFactsFact) (FinancialFact, error) {
@@ -563,6 +593,26 @@ func latestTTMAmount(facts []FinancialFact, metric string) (int64, bool) {
 }
 
 func parseDecimalMicros(n json.Number) (int64, error) {
+	const scale = 1_000_000
+	value := string(n)
+	integer, fraction, decimal := strings.Cut(value, ".")
+	if !decimal {
+		if whole, err := strconv.ParseInt(integer, 10, 64); err == nil && whole >= math.MinInt64/scale && whole <= math.MaxInt64/scale {
+			return whole * scale, nil
+		}
+	} else if len(fraction) > 0 && len(fraction) <= 6 {
+		whole, wholeErr := strconv.ParseInt(integer, 10, 64)
+		part, fractionErr := strconv.ParseUint(fraction, 10, 32)
+		if wholeErr == nil && fractionErr == nil && whole > math.MinInt64/scale && whole < math.MaxInt64/scale {
+			for digits := len(fraction); digits < 6; digits++ {
+				part *= 10
+			}
+			if integer[0] == '-' {
+				return whole*scale - int64(part), nil
+			}
+			return whole*scale + int64(part), nil
+		}
+	}
 	r, ok := new(big.Rat).SetString(string(n))
 	if !ok {
 		return 0, fmt.Errorf("invalid decimal value")

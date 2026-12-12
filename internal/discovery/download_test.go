@@ -120,6 +120,83 @@ func TestDownloaderReusesFreshCacheWithoutRequest(t *testing.T) {
 	}
 }
 
+func TestDownloaderDoesNotUseFallbackAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return nil, context.Canceled
+	})}
+	d := &Downloader{Client: client, CacheDir: t.TempDir(), MaxBytes: 1024}
+	if err := os.WriteFile(filepath.Join(d.CacheDir, "submissions.zip"), []byte("old cached payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := d.Download(ctx, "https://example.test/source", "submissions.zip", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Download() error = %v, want cancellation", err)
+	}
+}
+
+func TestVersionedDownloadPinsBytesAcrossRefreshAndCleanup(t *testing.T) {
+	const source = "https://example.test/submissions"
+	const otherSource = "https://other.test/submissions"
+	const key = "submissions.zip"
+	payloads := map[string]string{source: "version 1", otherSource: "other source"}
+	calls := 0
+	d := &Downloader{CacheDir: t.TempDir(), MaxBytes: 32, Client: &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		return responseForRequest(request, http.StatusOK, payloads[request.URL.String()]), nil
+	})}}
+	ctx := context.Background()
+	legacy := filepath.Join(d.CacheDir, key)
+	if err := os.WriteFile(legacy, []byte("legacy unverified bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := d.openVersionedDownload(ctx, source, key, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.file.Close()
+	other, err := d.openVersionedDownload(ctx, otherSource, key, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.file.Close()
+	payloads[source] = strings.Repeat("x", 33)
+	if _, err := d.openVersionedDownload(ctx, source, key, 0); err == nil {
+		t.Fatal("accepted a response above the download budget")
+	}
+	payloads[source] = "version 2"
+	second, err := d.openVersionedDownload(ctx, source, key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.file.Close()
+	warm, err := d.openVersionedDownload(ctx, source, key, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warm.file.Close()
+	if first.Path == second.Path || first.Path == other.Path || warm.Path != second.Path || calls != 4 {
+		t.Fatalf("wrong cache version: first=%q second=%q other=%q warm=%q calls=%d", first.Path, second.Path, other.Path, warm.Path, calls)
+	}
+	if _, err := CleanupExpiredCache(d.CacheDir, 1, time.Now().AddDate(0, 0, 2)); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		result DownloadResult
+		body   string
+	}{{first, "version 1"}, {warm, "version 2"}, {other, "other source"}} {
+		if _, err := os.Stat(want.result.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired path still exists: %v", err)
+		}
+		got, err := io.ReadAll(io.NewSectionReader(want.result.file, 0, want.result.Size))
+		if err != nil || string(got) != want.body {
+			t.Fatalf("pinned bytes = %q, %v; want %q", got, err, want.body)
+		}
+	}
+}
+
 func TestDownloaderStopsStalledTransferAfterIdleTimeout(t *testing.T) {
 	body := &blockingReadCloser{closed: make(chan struct{})}
 	client := &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {

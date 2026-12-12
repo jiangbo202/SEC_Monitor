@@ -3,10 +3,38 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"gorm.io/gorm"
 )
+
+type discoverySyncRunKey struct{}
+
+// WithDiscoverySyncRun binds publication to a persisted workflow's lease.
+func WithDiscoverySyncRun(ctx context.Context, runID uint) context.Context {
+	return context.WithValue(ctx, discoverySyncRunKey{}, runID)
+}
+
+var errDiscoverySyncLeaseLost = errors.New("discovery sync lease is no longer active")
+
+func checkDiscoverySyncLease(ctx context.Context, tx *gorm.DB) error {
+	runID, bound := ctx.Value(discoverySyncRunKey{}).(uint)
+	if !bound {
+		return nil
+	}
+	// Acquire the SQLite write lock before testing ownership. Recovery and
+	// publication then serialize on the same database transaction.
+	result := tx.Model(&DiscoverySyncRun{}).Where("id = ? AND status = ?", runID, "running").
+		UpdateColumn("updated_at", gorm.Expr("updated_at"))
+	if result.Error != nil {
+		return fmt.Errorf("check discovery sync lease: %w", result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("%w: run %d", errDiscoverySyncLeaseLost, runID)
+	}
+	return nil
+}
 
 type DiscoverySyncRunQuery struct {
 	Page     int
@@ -36,6 +64,15 @@ func LatestDiscoverySyncRun(ctx context.Context, db *gorm.DB) (DiscoverySyncRun,
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return DiscoverySyncRun{}, nil
 	}
+	return run, err
+}
+
+func DiscoverySyncRunByID(ctx context.Context, db *gorm.DB, id uint) (DiscoverySyncRun, error) {
+	if db == nil {
+		return DiscoverySyncRun{}, errors.New("database is required")
+	}
+	var run DiscoverySyncRun
+	err := db.WithContext(ctx).First(&run, "id = ?", id).Error
 	return run, err
 }
 

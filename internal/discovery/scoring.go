@@ -239,10 +239,6 @@ func CandidateScoreToSnapshot(batchID string, score DiscoveryScore, now time.Tim
 	}
 }
 
-func hasRecentQualifiedInsider(rows []InsiderTransactionSnapshot, asOf time.Time) bool {
-	return hasRecentQualifiedInsiderWithLookback(rows, asOf, CandidateInsiderLookbackDays)
-}
-
 func hasRecentQualifiedInsiderWithLookback(rows []InsiderTransactionSnapshot, asOf time.Time, lookbackDays int) bool {
 	cutoff := asOf.AddDate(0, 0, -lookbackDays)
 	for _, row := range rows {
