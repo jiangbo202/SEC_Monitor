@@ -47,11 +47,7 @@ func (h *AppHandler) GetAIProviderConfig(c *gin.Context) {
 		return
 	}
 	providers, err := h.Configs.AIProviderConfigForDisplay(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, providers)
+	respond(c, providers, err)
 }
 
 func (h *AppHandler) UpdateAIProviderConfig(c *gin.Context) {
@@ -69,11 +65,7 @@ func (h *AppHandler) UpdateAIProviderConfig(c *gin.Context) {
 		return
 	}
 	providers, err := h.Configs.AIProviderConfigForDisplay(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, providers)
+	respond(c, providers, err)
 }
 
 func (h *AppHandler) ListAIPromptTemplates(c *gin.Context) {
@@ -82,11 +74,7 @@ func (h *AppHandler) ListAIPromptTemplates(c *gin.Context) {
 		return
 	}
 	templates, err := h.Configs.AIPromptTemplatesForScope(c.Request.Context(), c.Query("scope"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, templates)
+	respond(c, templates, err)
 }
 
 func (h *AppHandler) UpdateAIPromptTemplates(c *gin.Context) {
@@ -104,11 +92,7 @@ func (h *AppHandler) UpdateAIPromptTemplates(c *gin.Context) {
 		return
 	}
 	templates, err := h.Configs.AIPromptTemplates(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, templates)
+	respond(c, templates, err)
 }
 
 func (h *AppHandler) GenerateTickerAIAnalysis(c *gin.Context) {
@@ -213,11 +197,7 @@ func (h *AppHandler) ListAIAnalyses(c *gin.Context) {
 	}
 	page, pageSize := pageParams(c)
 	result, err := h.AIAnalysis.List(c.Request.Context(), service.AIAnalysisListFilter{SummaryOnly: c.Query("view") == "summary", Ticker: c.Query("ticker"), Scope: c.Query("scope"), Status: c.Query("status"), Page: page, PageSize: pageSize})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetAIAnalysis(c *gin.Context) {
@@ -231,9 +211,5 @@ func (h *AppHandler) GetAIAnalysis(c *gin.Context) {
 		return
 	}
 	result, err := h.AIAnalysis.Get(c.Request.Context(), uint(id), c.Query("view") == "prompts")
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }

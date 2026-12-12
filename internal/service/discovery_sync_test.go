@@ -261,6 +261,42 @@ func TestDiscoverySyncServiceRecoversFreshOrphanAtStartup(t *testing.T) {
 	}
 }
 
+func TestDiscoverySyncServiceNewRunClosesStaleStepsAndRejectsLateUpdates(t *testing.T) {
+	db := testDiscoveryDB(t)
+	svc := NewDiscoverySyncService(db, config.DiscoveryConfig{})
+	startedAt := time.Now().UTC().Add(-2 * time.Hour)
+	stale := discovery.DiscoverySyncRun{Kind: "full", Status: "running", Phase: "security_universe", StartedAt: startedAt, UpdatedAt: startedAt}
+	if err := db.Create(&stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	step := svc.startDiscoverySyncStep(stale.ID, "metadata", "loading")
+	if step.ID == 0 {
+		t.Fatal("expected a step on the original running workflow")
+	}
+	fresh, err := svc.startDiscoverySyncRun("full")
+	if err != nil || fresh.ID == 0 {
+		t.Fatalf("starting replacement workflow: id=%d, err=%v", fresh.ID, err)
+	}
+	svc.updateDiscoverySyncRun(stale.ID, "market_prescreen", "late-batch", "")
+	svc.finishDiscoverySyncRun(stale.ID, "completed", "done", "", "", nil)
+	svc.finishDiscoverySyncStep(step.ID, "completed", 20, nil)
+	if late := svc.startDiscoverySyncStep(stale.ID, "market_prescreen", "late step"); late.ID != 0 {
+		t.Fatalf("created step for expired run: %+v", late)
+	}
+	if err := db.First(&stale, stale.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stale.Status != DiscoverySyncRunStatusFailed || stale.Phase != "failed" || stale.SecurityBatchID != "" {
+		t.Fatalf("late write changed recovered workflow: %+v", stale)
+	}
+	if err := db.First(&step, step.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if step.Status != "failed" || step.CompletedAt == nil || step.RecordCount != 0 {
+		t.Fatalf("late write changed recovered step: %+v", step)
+	}
+}
+
 type blockingLeaseDiscoveryRunner struct {
 	started chan struct{}
 	unblock chan struct{}

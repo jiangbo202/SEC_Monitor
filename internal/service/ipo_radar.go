@@ -874,7 +874,7 @@ func (s *IPORadarService) RefreshWithTrigger(ctx context.Context, trigger string
 			return out, err
 		}
 	}
-	if err := s.notifyFollowedCompanyProgress(ctx, run.ID, trigger); err != nil {
+	if err := s.notifyFollowedCompanyProgress(ctx, run.ID, trigger, startedAt); err != nil {
 		s.finishSyncRun(ctx, run.ID, out, "failed", err.Error())
 		return out, err
 	}
@@ -882,7 +882,7 @@ func (s *IPORadarService) RefreshWithTrigger(ctx context.Context, trigger string
 	return out, nil
 }
 
-func (s *IPORadarService) notifyFollowedCompanyProgress(ctx context.Context, syncRunID uint, trigger string) error {
+func (s *IPORadarService) notifyFollowedCompanyProgress(ctx context.Context, syncRunID uint, trigger string, asOf time.Time) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -893,7 +893,7 @@ func (s *IPORadarService) notifyFollowedCompanyProgress(ctx context.Context, syn
 	if err := s.db.WithContext(ctx).Find(&follows).Error; err != nil || len(follows) == 0 {
 		return err
 	}
-	companies, err := s.allCompanies(ctx, time.Now().UTC())
+	companies, err := s.allCompanies(ctx, asOf)
 	if err != nil {
 		return err
 	}

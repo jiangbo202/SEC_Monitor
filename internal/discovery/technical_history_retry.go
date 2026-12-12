@@ -236,10 +236,6 @@ func resolveTechnicalHistoryRetry(ctx context.Context, db *gorm.DB, batchID, tic
 	})
 }
 
-func technicalHistoryRetryDelay(reason string, failures int) time.Duration {
-	return technicalHistoryRetryDelayForCoverage(reason, failures, 0, 0)
-}
-
 func technicalHistoryRetryDelayForCoverage(reason string, failures, sampleDays, requiredDays int) time.Duration {
 	if failures < 1 {
 		failures = 1

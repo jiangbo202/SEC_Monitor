@@ -471,7 +471,7 @@ func TestIPORadarFollowUsesBaselineThenNotifiesProgress(t *testing.T) {
 	if err != nil || followedPage.Total != 1 || !followedPage.Items[0].Followed {
 		t.Fatalf("followed company page=%+v err=%v", followedPage, err)
 	}
-	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test"); err != nil {
+	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test", now); err != nil {
 		t.Fatalf("notify unchanged follow: %v", err)
 	}
 	var count int64
@@ -482,13 +482,13 @@ func TestIPORadarFollowUsesBaselineThenNotifiesProgress(t *testing.T) {
 	if err := db.Create(&model.IPOFiling{FilingID: "acme-amendment", CIK: "0000000001", CompanyName: "Acme Inc.", FilingType: "S-1/A", FilingDate: now, AcceptedAt: &acceptedAt, FilingURL: "https://sec.test/s1a"}).Error; err != nil {
 		t.Fatalf("seed progress filing: %v", err)
 	}
-	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test"); err != nil {
+	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test", acceptedAt); err != nil {
 		t.Fatalf("notify progress: %v", err)
 	}
 	if err := db.Model(&model.InAppNotification{}).Where("source = ?", "ipo_progress").Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("ipo progress notifications = %d, err=%v", count, err)
 	}
-	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test"); err != nil {
+	if err := svc.notifyFollowedCompanyProgress(context.Background(), 0, "test", acceptedAt); err != nil {
 		t.Fatalf("repeat progress notification: %v", err)
 	}
 	if err := db.Model(&model.InAppNotification{}).Where("source = ?", "ipo_progress").Count(&count).Error; err != nil || count != 1 {

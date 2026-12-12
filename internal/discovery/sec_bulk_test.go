@@ -6,14 +6,46 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestSECScalarParsingMatchesExactRationalArithmetic(t *testing.T) {
+	for _, input := range []string{
+		"0", "-0", "+1", "0012", "0x12", "1_000", "0012.5", "-0.5", "0.000001",
+		".5", "1e6", "1/2", "1.0000000", "1.0000001", "9223372036854.775807",
+		"-9223372036854.775808", "9223372036854.775808", "9223372036854775807",
+		"", "1.+5", "1.9x", " 4 ", "1e999",
+	} {
+		t.Run(input, func(t *testing.T) {
+			number := json.Number(input)
+			r, parsed := new(big.Rat).SetString(input)
+			gotShares, err := parseShares(number)
+			wantShares := parsed && r.IsInt() && r.Sign() >= 0 && r.Num().IsInt64()
+			if wantShares != (err == nil) || wantShares && gotShares != r.Num().Int64() {
+				t.Fatalf("shares = %d, %v", gotShares, err)
+			}
+			if parsed {
+				r.Mul(r, big.NewRat(1_000_000, 1))
+			}
+			wantAmount := parsed && r.IsInt() && r.Num().IsInt64()
+			gotAmount, err := parseDecimalMicros(number)
+			if wantAmount != (err == nil) || wantAmount && gotAmount != r.Num().Int64() {
+				t.Fatalf("micros = %d, %v", gotAmount, err)
+			}
+		})
+	}
+}
 
 func zipFile(t *testing.T, entries map[string]string) string {
 	t.Helper()
@@ -76,6 +108,77 @@ func TestParseSECSubmissions(t *testing.T) {
 	wantCompleted := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	if x.CompanyName != "Acme" || x.SIC != 3571 || x.SICDescription != "ELECTRONIC COMPUTERS" || x.LatestAnnualForm != "10-K/A" || !x.HasBusinessCombinationItem201 || x.BusinessCombinationCompletedAt == nil || !x.BusinessCombinationCompletedAt.Equal(wantCompleted) || len(x.RecentForms) != 4 {
 		t.Fatalf("metadata = %#v", x)
+	}
+}
+
+func TestParseSECSubmissionsStopsOnCancellation(t *testing.T) {
+	p := zipFile(t, map[string]string{"CIK0000001234.json": `{"cik":1234}`})
+	z, err := zip.OpenReader(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	limits := ZIPParseLimits{MaxEntryBytes: 1024, MaxTotalBytes: 1024}
+	if _, err := parseSECSubmissionsZIP(ctx, &z.Reader, nil, limits); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+func TestSECZIPParsersCountDirectoryEntriesTowardLimit(t *testing.T) {
+	p := zipFile(t, map[string]string{"one/": "", "two/": ""})
+	z, err := zip.OpenReader(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	limits := ZIPParseLimits{MaxEntries: 1, MaxEntryBytes: 1024, MaxTotalBytes: 1024}
+	_, submissionsErr := ParseSECSubmissionsZIP(&z.Reader, limits)
+	_, sharesErr := ParseSECCompanyFactsZIP(&z.Reader, nil, limits)
+	_, financialsErr := ParseSECFinancialFactsZIP(&z.Reader, nil, limits)
+	for _, err := range []error{submissionsErr, sharesErr, financialsErr} {
+		if err == nil || !strings.Contains(err.Error(), "contains 2 entries, maximum is 1") {
+			t.Fatalf("expected directory entries to count toward the limit, got %v", err)
+		}
+	}
+}
+
+func TestSECSubmissionsIsolatesIssuerFailuresAndResolvesOnRecovery(t *testing.T) {
+	ctx := context.Background()
+	db := openMigratedTestDatabase(t)
+	inputs := map[string]string{"CIK0000000001.json": "invalid JSON"}
+	for i := 2; i <= 100; i++ {
+		inputs[fmt.Sprintf("CIK%010d.json", i)] = fmt.Sprintf(`{"cik":%d}`, i)
+	}
+	parse := func(version string) (map[string]SecuritySourceRecord, error) {
+		archive, err := zip.OpenReader(zipFile(t, inputs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.Close()
+		review := newSECArchiveReview(db)
+		records, err := parseSECSubmissionsWithReview(ctx, &archive.Reader, nil, ZIPParseLimits{MaxEntryBytes: 1024, MaxTotalBytes: 1 << 20}, review)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return records, review.persist(ctx, db, "sec_submissions", version)
+	}
+	if records, err := parse("v1"); err != nil || len(records) != 99 {
+		t.Fatalf("expected one quarantined issuer and 99 usable records, got %d, %v", len(records), err)
+	}
+	inputs["CIK0000000002.json"] = `{"cik":99}`
+	if _, err := parse("v2"); err == nil {
+		t.Fatal("accepted coverage below 99%")
+	}
+	inputs["CIK0000000001.json"] = `{"cik":1}`
+	inputs["CIK0000000002.json"] = `{"cik":2}`
+	if records, err := parse("v3"); err != nil || len(records) != 100 {
+		t.Fatalf("recovery parsed %d, %v", len(records), err)
+	}
+	var count int64
+	if err := db.Model(&DataQualityIncident{}).Where("domain = ? AND status = ?", "sec_submissions", DataQualityIncidentResolved).Count(&count).Error; err != nil || count != 2 {
+		t.Fatalf("resolved incidents = %d, %v", count, err)
 	}
 }
 
@@ -254,7 +357,7 @@ func TestParseSECCompanyFactsAggregateLimit(t *testing.T) {
 
 func TestSECBulkSource(t *testing.T) {
 	tickers := `{"fields":["cik","name","ticker","exchange"],"data":[[1234,"Acme","ACME","Nasdaq"]]}`
-	sub := makeZIPBytes(t, map[string]string{"CIK0000001234.json": `{"name":"Acme","cik":1234,"sic":"3571","stateOfIncorporation":"DE","filings":{"recent":{"form":["10-Q"],"accessionNumber":["0000001234-26-000001"],"filingDate":["2026-05-01"],"acceptanceDateTime":["2026-05-01T12:34:56Z"]}}}`})
+	sub := makeZIPBytes(t, map[string]string{"CIK0000001234.json": `{"name":"Acme","cik":1234,"sic":"3571","stateOfIncorporation":"DE","filings":{"recent":{"form":["10-Q"],"accessionNumber":["0000001234-26-000001"],"filingDate":["2026-05-01"],"acceptanceDateTime":["2026-05-01T12:34:56Z"]}}}`, "CIK0000009999.json": "invalid JSON for an unmapped issuer"})
 	cf := makeZIPBytes(t, map[string]string{"CIK0000001234.json": `{"cik":1234,"facts":{"dei":{"EntityCommonStockSharesOutstanding":{"units":{"shares":[{"val":40000000,"end":"2026-03-31","filed":"2026-05-01","form":"10-Q","accn":"0000001234-26-000001"}]}}},"us-gaap":{"RevenueFromContractWithCustomerExcludingAssessedTax":{"units":{"USD":[{"val":15000000,"start":"2026-01-01","end":"2026-03-31","filed":"2026-05-01","form":"10-Q","accn":"0000001234-26-000001"}]}}}}}`})
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var b []byte
@@ -293,6 +396,13 @@ func TestSECBulkSource(t *testing.T) {
 	}
 	if len(financials) != 1 || financials[0].Metric != FinancialMetricRevenue || financialVersion.Source != "sec-financialfacts" {
 		t.Fatalf("financials/version=%#v %#v", financials, financialVersion)
+	}
+	fundamentals, err := s.LoadSecurityFundamentals(context.Background(), map[string]struct{}{"0000001234": {}}, recs, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(facts, fundamentals.Shares) || !reflect.DeepEqual(financials, fundamentals.FinancialFacts) || financialVersion != fundamentals.FinancialVersion {
+		t.Fatalf("single-pass archive disagrees with standalone parsers: %+v", fundamentals)
 	}
 }
 

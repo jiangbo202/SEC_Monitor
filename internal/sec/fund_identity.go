@@ -612,10 +612,6 @@ func parseFundIndexSeriesClassTable(body string) (fundIndexParseResult, bool) {
 	return result, seenSeries
 }
 
-func fundIndexRowText(row string) string {
-	return strings.Join(fundIndexRowCells(row), " ")
-}
-
 func fundIndexRowCells(row string) []string {
 	cellPattern := regexp.MustCompile(`(?is)<t[dh]\b[^>]*>(.*?)</t[dh]>`)
 	cells := cellPattern.FindAllStringSubmatch(row, -1)

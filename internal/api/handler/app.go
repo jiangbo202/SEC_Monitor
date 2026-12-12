@@ -55,6 +55,7 @@ type AppHandler struct {
 	EarningsPreview        *service.EarningsPreviewService
 	Scheduler              SchedulerController
 	candidateSummary       candidateSummaryCache
+	candidatePages         candidatePageCache
 	dashboardCacheMu       sync.RWMutex
 	dashboardBuildMu       sync.Mutex
 	dashboardCache         DashboardSummary
@@ -147,11 +148,7 @@ func (h *AppHandler) ListMacroReleases(c *gin.Context) {
 		}
 	}
 	result, err := h.Macro.List(c.Request.Context(), filter)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // SyncMacroReleases fetches supported official agency calendars and release
@@ -193,11 +190,7 @@ func (h *AppHandler) GetInstitutionalFilingDetail(c *gin.Context) {
 
 func (h *AppHandler) SyncInstitutionalFilings(c *gin.Context) {
 	result, err := service.NewInstitutionalHoldingsService(h.DB).Sync(context.WithoutCancel(c.Request.Context()))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetMarketTrend(c *gin.Context) {
@@ -215,11 +208,7 @@ func (h *AppHandler) GetMarketTrend(c *gin.Context) {
 		historyDays = parsed
 	}
 	result, err := h.MarketTrend.List(c.Request.Context(), historyDays)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshMarketTrend(c *gin.Context) {
@@ -250,11 +239,7 @@ func (h *AppHandler) GetUSFutures(c *gin.Context) {
 		historyDays = parsed
 	}
 	result, err := h.USFutures.List(c.Request.Context(), historyDays)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshUSFutures(c *gin.Context) {
@@ -413,7 +398,7 @@ func (h *AppHandler) ListDiscoveryCandidates(c *gin.Context) {
 			}
 		}
 	}
-	result, err := discovery.ListCandidateScores(c.Request.Context(), h.DiscoveryDB, discovery.CandidateScoreQuery{
+	h.renderCandidatePage(c, discovery.CandidateScoreQuery{
 		Page: page, PageSize: pageSize, Ticker: c.Query("ticker"), Grade: c.Query("grade"),
 		SectorCategory: c.Query("sector_category"), QualityTier: c.Query("quality_tier"), ChangeStatus: c.Query("change_status"), TechnicalSignal: c.Query("technical_signal"), ResearchReadiness: c.Query("research_readiness"),
 		SortBy: c.Query("sort_by"), SortOrder: c.Query("sort_order"), MinReviewPriorityScore: minPriority,
@@ -429,11 +414,6 @@ func (h *AppHandler) ListDiscoveryCandidates(c *gin.Context) {
 		FollowedOnly:            followedOnly,
 		HasTenB5One:             hasTenB5One,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
 }
 
 func (h *AppHandler) ListPriceActionCycleTransitions(c *gin.Context) {
@@ -448,11 +428,7 @@ func (h *AppHandler) ListPriceActionCycleTransitions(c *gin.Context) {
 		tickers = append(tickers, item.Ticker)
 	}
 	result, err := discovery.ListPriceActionPhaseTransitions(c.Request.Context(), h.DiscoveryDB, tickers, limit)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetPriceActionCycleTimeline(c *gin.Context) {
@@ -494,11 +470,7 @@ func (h *AppHandler) GetPriceActionCycleTimeline(c *gin.Context) {
 		return
 	}
 	result, err := discovery.GetPriceActionTimeline(c.Request.Context(), h.DiscoveryDB, ticker, c.Query("rule_version"), fromDate, toDate, changesOnly, limit)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetPriceActionCycleEffectiveness(c *gin.Context) {
@@ -512,11 +484,7 @@ func (h *AppHandler) GetPriceActionCycleEffectiveness(c *gin.Context) {
 		profile = config.ActiveProfile
 	}
 	result, err := discovery.GetPriceActionEffectiveness(c.Request.Context(), h.DiscoveryDB, profile)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ReplayPriceActionCycleHistory(c *gin.Context) {
@@ -526,20 +494,12 @@ func (h *AppHandler) ReplayPriceActionCycleHistory(c *gin.Context) {
 		return
 	}
 	result, err := discovery.ReplayPriceActionCycleHistory(context.WithoutCancel(c.Request.Context()), h.DiscoveryDB, scope, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetPriceActionCycleConfig(c *gin.Context) {
 	result, err := discovery.GetPriceActionCycleConfig(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpdatePriceActionCycleConfig(c *gin.Context) {
@@ -552,20 +512,12 @@ func (h *AppHandler) UpdatePriceActionCycleConfig(c *gin.Context) {
 		return
 	}
 	result, err := discovery.UpdatePriceActionCycleConfig(c.Request.Context(), h.DiscoveryDB, input.ActiveProfile, input.ShadowProfile)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RollbackPriceActionCycleConfig(c *gin.Context) {
 	result, err := discovery.RollbackPriceActionCycleConfig(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetPriceActionCycleShadowComparison(c *gin.Context) {
@@ -575,11 +527,7 @@ func (h *AppHandler) GetPriceActionCycleShadowComparison(c *gin.Context) {
 		return
 	}
 	result, err := discovery.BuildPriceActionShadowComparison(c.Request.Context(), h.DiscoveryDB, scope)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetPriceActionCycleHealth(c *gin.Context) {
@@ -675,30 +623,18 @@ func (h *AppHandler) CheckDiscoverySmallCapEligibility(c *gin.Context) {
 		return
 	}
 	result, err := discovery.CheckSmallCapEligibility(c.Request.Context(), h.DiscoveryDB, input, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListDiscoverySmallCapEligibilityChecks(c *gin.Context) {
 	page, pageSize := pageParams(c)
 	result, err := discovery.ListSmallCapEligibilityCheckHistory(c.Request.Context(), h.DiscoveryDB, page, pageSize, c.Query("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoveryCandidateOverview(c *gin.Context) {
 	result, err := h.readCandidateOverview(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListCandidateWatches(c *gin.Context) {
@@ -706,11 +642,7 @@ func (h *AppHandler) ListCandidateWatches(c *gin.Context) {
 	result, err := discovery.ListCandidateWatches(c.Request.Context(), h.DiscoveryDB, discovery.CandidateWatchQuery{
 		Page: page, PageSize: pageSize, Ticker: c.Query("ticker"), Status: c.Query("status"),
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetCandidateReviewQueue(c *gin.Context) {
@@ -724,11 +656,7 @@ func (h *AppHandler) GetCandidateReviewQueue(c *gin.Context) {
 		now = time.Now().In(location)
 	}
 	result, err := discovery.ListCandidateReviewQueue(c.Request.Context(), h.DiscoveryDB, now)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpsertCandidateWatch(c *gin.Context) {
@@ -738,11 +666,7 @@ func (h *AppHandler) UpsertCandidateWatch(c *gin.Context) {
 		return
 	}
 	result, err := discovery.UpsertCandidateWatch(c.Request.Context(), h.DiscoveryDB, input)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) DeleteCandidateWatch(c *gin.Context) {
@@ -760,11 +684,7 @@ func (h *AppHandler) DeleteCandidateWatch(c *gin.Context) {
 
 func (h *AppHandler) ListCandidateResearchPositions(c *gin.Context) {
 	result, err := discovery.ListCandidateResearchPositions(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpsertCandidateResearchPosition(c *gin.Context) {
@@ -814,11 +734,7 @@ func (h *AppHandler) UpsertCandidateResearchPosition(c *gin.Context) {
 
 func (h *AppHandler) GetDiscoveryResearchActionGate(c *gin.Context) {
 	result, err := h.readResearchActionGate(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) DeleteCandidateResearchPosition(c *gin.Context) {
@@ -836,11 +752,7 @@ func (h *AppHandler) DeleteCandidateResearchPosition(c *gin.Context) {
 
 func (h *AppHandler) ListResearchTradeLedger(c *gin.Context) {
 	result, err := discovery.ListResearchTradeLedger(c.Request.Context(), h.DiscoveryDB, c.Query("ticker"), time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) CreateResearchTradeDecision(c *gin.Context) {
@@ -900,11 +812,7 @@ func (h *AppHandler) GetDiscoveryCandidateDetail(c *gin.Context) {
 // not make an external SEC request while rendering a page.
 func (h *AppHandler) GetDiscoveryCompanyProfile(c *gin.Context) {
 	result, err := discovery.GetCompanyProfile(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"), c.Query("cik"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // ListDiscoveryCompanyProfileRecoveryQueue exposes persisted, failed
@@ -936,11 +844,7 @@ func (h *AppHandler) ListDiscoveryCompanyProfileRecoveryQueue(c *gin.Context) {
 // read-only: it never invokes a market provider while the log page loads.
 func (h *AppHandler) ListDiscoveryMarketPriceRecoveryQueue(c *gin.Context) {
 	result, err := discovery.ListCurrentCandidateMarketPriceRecoveryQueue(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // RefreshDiscoveryCandidateMarketHistory requests price history for exactly
@@ -949,11 +853,7 @@ func (h *AppHandler) ListDiscoveryMarketPriceRecoveryQueue(c *gin.Context) {
 // batch and are refreshed by the normal market workflow.
 func (h *AppHandler) RefreshDiscoveryCandidateMarketHistory(c *gin.Context) {
 	result, err := h.discoverySyncService().RefreshCandidateMarketHistoryAndScore(context.WithoutCancel(c.Request.Context()), c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // RefreshDiscoveryCompanyProfile explicitly refreshes a single cached
@@ -1010,11 +910,7 @@ func (h *AppHandler) ProbeDiscoveryLongbridgeQuote(c *gin.Context) {
 // It intentionally does not make a Longbridge call on page load.
 func (h *AppHandler) GetDiscoveryAnalystRating(c *gin.Context) {
 	result, err := discovery.GetAnalystRating(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // GetDiscoveryTickerFairValue returns a fully local, cached estimate view for
@@ -1022,11 +918,7 @@ func (h *AppHandler) GetDiscoveryAnalystRating(c *gin.Context) {
 // and local EOD close; opening a page never makes a Longbridge request.
 func (h *AppHandler) GetDiscoveryTickerFairValue(c *gin.Context) {
 	result, err := discovery.GetTickerFairValueEstimate(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // GetDiscoveryTickerInstitutionalHoldings serves the complete locally saved
@@ -1034,11 +926,7 @@ func (h *AppHandler) GetDiscoveryTickerFairValue(c *gin.Context) {
 // external request while a watch-target detail is opening.
 func (h *AppHandler) GetDiscoveryTickerInstitutionalHoldings(c *gin.Context) {
 	result, err := discovery.GetTickerInstitutionalHoldingHistory(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshDiscoveryInstitutionalOwnership(c *gin.Context) {
@@ -1061,20 +949,12 @@ func (h *AppHandler) RefreshDiscoveryInstitutionalOwnership(c *gin.Context) {
 func (h *AppHandler) ListDiscoveryOptionResearch(c *gin.Context) {
 	page, pageSize := pageParams(c)
 	result, err := discovery.ListOptionResearch(c.Request.Context(), h.DiscoveryDB, discovery.OptionResearchListQuery{Page: page, PageSize: pageSize})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoveryOptionResearch(c *gin.Context) {
 	result, err := discovery.GetOptionResearch(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshDiscoveryOptionResearch(c *gin.Context) {
@@ -1100,11 +980,7 @@ func (h *AppHandler) RefreshDiscoveryOptionResearch(c *gin.Context) {
 // plan transitions. It never fetches a market quote while a detail view opens.
 func (h *AppHandler) GetDiscoveryTickerTradeSetupHistory(c *gin.Context) {
 	result, err := discovery.GetTradeSetupStatusHistory(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"), 100)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // RefreshDiscoveryAnalystRating explicitly refreshes one issuer. It does not
@@ -1183,20 +1059,12 @@ func (h *AppHandler) UpsertDiscoveryCandidateBusinessModel(c *gin.Context) {
 	}
 	input.Ticker = c.Param("ticker")
 	result, err := discovery.UpsertCandidateBusinessModel(c.Request.Context(), h.DiscoveryDB, input)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoveryProfitHistory(c *gin.Context) {
 	result, err := discovery.GetProfitHistory(c.Request.Context(), h.DiscoveryDB, c.Param("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) listRecentCandidateFilings(ctx context.Context, ticker, cik string, limit int) ([]discovery.RecentSECFiling, error) {
@@ -1233,25 +1101,26 @@ func (h *AppHandler) listRecentCandidateFilings(ctx context.Context, ticker, cik
 
 func (h *AppHandler) GetDiscoveryCandidateHealth(c *gin.Context) {
 	result, err := h.readCandidateHealth(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshDiscoveryCandidates(c *gin.Context) {
+	if c.Query("async") == "true" {
+		run, err := h.discoverySyncService().StartFullDiscovery(c.Request.Context())
+		if err != nil {
+			Error(c, err)
+			return
+		}
+		Accepted(c, run)
+		return
+	}
 	// A full SEC discovery run can take much longer than an HTTP request.  The
 	// browser may cancel its request while the user keeps the page open (or
 	// navigates away), but that must not abort the persisted workflow midway.
 	// Run still applies configured per-phase timeouts and an outer SEC workflow
 	// safety limit internally.
 	result, err := h.discoverySyncService().Run(context.WithoutCancel(c.Request.Context()))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ForceRefreshDiscoveryMarketPrices(c *gin.Context) {
@@ -1259,11 +1128,7 @@ func (h *AppHandler) ForceRefreshDiscoveryMarketPrices(c *gin.Context) {
 	// SEC bulk data; it only requests the most recently completed market close
 	// when the regular pre-close cache reuse cannot supply sufficient coverage.
 	result, err := h.discoverySyncService().RunMarketOnlyForceLive(context.WithoutCancel(c.Request.Context()))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) BackfillDiscoveryCandidateTechnicalHistory(c *gin.Context) {
@@ -1277,20 +1142,12 @@ func (h *AppHandler) BackfillDiscoveryCandidateTechnicalHistory(c *gin.Context) 
 	// Historical price backfills are similarly long-running and rate-limited by
 	// providers, so do not couple their execution to the browser connection.
 	result, err := h.discoverySyncService().BackfillTechnicalHistory(context.WithoutCancel(c.Request.Context()), input.LookbackDays)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListDiscoveryTechnicalHistoryRecoveryQueue(c *gin.Context) {
 	result, err := discovery.ListTechnicalHistoryRecoveryQueue(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RetryDiscoveryTechnicalHistoryTicker(c *gin.Context) {
@@ -1312,20 +1169,12 @@ func (h *AppHandler) RetryDiscoveryTechnicalHistoryTicker(c *gin.Context) {
 
 func (h *AppHandler) GetDiscoveryCandidateReport(c *gin.Context) {
 	result, err := discovery.BuildCandidateReport(c.Request.Context(), h.DiscoveryDB, c.Query("date"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoveryCandidateEffectiveness(c *gin.Context) {
 	result, err := h.readCandidateEffectiveness(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // RefreshDiscoveryCandidateEffectiveness advances only local signal outcomes.
@@ -1364,20 +1213,12 @@ func (h *AppHandler) ReplayDiscoveryCandidateEffectiveness(c *gin.Context) {
 
 func (h *AppHandler) GetTradePlanSimulations(c *gin.Context) {
 	result, err := h.tradePlanSimulationService().Report(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RebuildTradePlanSimulations(c *gin.Context) {
 	result, err := h.tradePlanSimulationService().Rebuild(context.WithoutCancel(c.Request.Context()))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ExportDiscoveryCandidatesCSV(c *gin.Context) {
@@ -1407,20 +1248,12 @@ func (h *AppHandler) PreviewDiscoveryCandidateSummary(c *gin.Context) {
 		limit = parsed
 	}
 	result, err := discovery.BuildCandidateSummary(c.Request.Context(), h.DiscoveryDB, limit)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) PreviewDiscoveryCandidateNotification(c *gin.Context) {
 	result, err := h.candidateNotificationService().Preview(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) SendDiscoveryCandidateNotification(c *gin.Context) {
@@ -1430,20 +1263,12 @@ func (h *AppHandler) SendDiscoveryCandidateNotification(c *gin.Context) {
 		return
 	}
 	result, err := h.candidateNotificationService().Send(c.Request.Context(), input)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) PreviewTradeSetupNotification(c *gin.Context) {
 	result, _, err := h.tradeSetupNotificationService().Preview(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) SendTradeSetupNotification(c *gin.Context) {
@@ -1453,11 +1278,7 @@ func (h *AppHandler) SendTradeSetupNotification(c *gin.Context) {
 		return
 	}
 	result, err := h.tradeSetupNotificationService().Send(c.Request.Context(), input)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListDiscoveryBatches(c *gin.Context) {
@@ -1465,11 +1286,7 @@ func (h *AppHandler) ListDiscoveryBatches(c *gin.Context) {
 	result, err := discovery.ListBatches(c.Request.Context(), h.DiscoveryDB, discovery.BatchQuery{
 		Page: page, PageSize: pageSize, Kind: c.Query("kind"), Status: c.Query("status"),
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListDiscoveryProviderRuns(c *gin.Context) {
@@ -1477,20 +1294,12 @@ func (h *AppHandler) ListDiscoveryProviderRuns(c *gin.Context) {
 	result, err := discovery.ListProviderDiagnostics(c.Request.Context(), h.DiscoveryDB, discovery.ProviderRunQuery{
 		Page: page, PageSize: pageSize, Provider: c.Query("provider"), Status: c.Query("status"), BatchID: c.Query("batch_id"),
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoverySyncStatus(c *gin.Context) {
 	run, err := discovery.LatestDiscoverySyncRun(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, run)
+	respond(c, run, err)
 }
 
 func (h *AppHandler) ListDiscoverySyncRuns(c *gin.Context) {
@@ -1498,20 +1307,26 @@ func (h *AppHandler) ListDiscoverySyncRuns(c *gin.Context) {
 	result, err := discovery.ListDiscoverySyncRuns(c.Request.Context(), h.DiscoveryDB, discovery.DiscoverySyncRunQuery{
 		Page: page, PageSize: pageSize, Status: c.Query("status"), Kind: c.Query("kind"),
 	})
-	if err != nil {
-		Error(c, err)
+	respond(c, result, err)
+}
+
+func (h *AppHandler) GetDiscoverySyncRun(c *gin.Context) {
+	id := uintParam(c, "id")
+	if id == 0 {
+		Error(c, service.ErrValidation)
 		return
 	}
-	OK(c, result)
+	run, err := discovery.DiscoverySyncRunByID(c.Request.Context(), h.DiscoveryDB, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		Error(c, service.ErrNotFound)
+		return
+	}
+	respond(c, run, err)
 }
 
 func (h *AppHandler) ListDiscoverySyncSteps(c *gin.Context) {
 	result, err := discovery.ListDiscoverySyncSteps(c.Request.Context(), h.DiscoveryDB, uintParam(c, "id"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetDiscoveryStorageHealth(c *gin.Context) {
@@ -1521,11 +1336,7 @@ func (h *AppHandler) GetDiscoveryStorageHealth(c *gin.Context) {
 		return
 	}
 	result, err := discovery.InspectStorage(cfg.Database.DSN, cfg.CacheDir)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) PreviewDiscoveryCacheCleanup(c *gin.Context) {
@@ -1535,11 +1346,7 @@ func (h *AppHandler) PreviewDiscoveryCacheCleanup(c *gin.Context) {
 		return
 	}
 	result, err := discovery.PreviewCacheCleanup(cfg.CacheDir, cfg.CacheRetentionDays, time.Now())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) CleanupDiscoveryCache(c *gin.Context) {
@@ -1561,11 +1368,7 @@ func (h *AppHandler) CleanupDiscoveryCache(c *gin.Context) {
 
 func (h *AppHandler) ListDiscoveryProviderHealth(c *gin.Context) {
 	result, err := discovery.ListProviderHealth(c.Request.Context(), h.DiscoveryDB)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // GetDiscoveryProviderObservability returns locally recorded provider state.
@@ -1578,11 +1381,7 @@ func (h *AppHandler) GetDiscoveryProviderObservability(c *gin.Context) {
 		return
 	}
 	result, err := discovery.GetProviderObservability(c.Request.Context(), h.DiscoveryDB, cfg)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) candidateNotificationService() *service.CandidateNotificationService {
@@ -1777,11 +1576,7 @@ func (h *AppHandler) ListWatchTargets(c *gin.Context) {
 // usable even while a market-data provider is degraded.
 func (h *AppHandler) ListWatchTargetEarningsPreviews(c *gin.Context) {
 	items, err := h.earningsPreviewService().List(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, items)
+	respond(c, items, err)
 }
 
 func (h *AppHandler) CreateWatchTarget(c *gin.Context) {
@@ -1800,11 +1595,7 @@ func (h *AppHandler) CreateWatchTarget(c *gin.Context) {
 
 func (h *AppHandler) GetWatchTarget(c *gin.Context) {
 	target, err := h.Targets.Get(c.Request.Context(), uintParam(c, "id"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, target)
+	respond(c, target, err)
 }
 
 func (h *AppHandler) GetWatchTargetEarningsPreview(c *gin.Context) {
@@ -1814,11 +1605,7 @@ func (h *AppHandler) GetWatchTargetEarningsPreview(c *gin.Context) {
 		return
 	}
 	result, err := h.earningsPreviewService().Get(c.Request.Context(), target.ID)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshWatchTargetEarningsPreview(c *gin.Context) {
@@ -1843,11 +1630,7 @@ func (h *AppHandler) GetWatchTargetTechnicalHistory(c *gin.Context) {
 		return
 	}
 	result, err := discovery.GetTickerTechnicalHistory(c.Request.Context(), h.DiscoveryDB, target.Ticker)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) BackfillWatchTargetTechnicalHistory(c *gin.Context) {
@@ -1864,11 +1647,7 @@ func (h *AppHandler) BackfillWatchTargetTechnicalHistory(c *gin.Context) {
 		return
 	}
 	result, err := h.discoverySyncService().BackfillTickerTechnicalHistory(c.Request.Context(), target.Ticker, input.LookbackDays)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpdateWatchTarget(c *gin.Context) {
@@ -1878,11 +1657,7 @@ func (h *AppHandler) UpdateWatchTarget(c *gin.Context) {
 		return
 	}
 	target, err := h.Targets.Update(c.Request.Context(), uintParam(c, "id"), input, operator(c))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, target)
+	respond(c, target, err)
 }
 
 func (h *AppHandler) DeleteWatchTarget(c *gin.Context) {
@@ -1902,29 +1677,17 @@ func (h *AppHandler) SetWatchTargetStatus(c *gin.Context) {
 		return
 	}
 	target, err := h.Targets.SetStatus(c.Request.Context(), uintParam(c, "id"), input.Status, operator(c))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, target)
+	respond(c, target, err)
 }
 
 func (h *AppHandler) SyncWatchTarget(c *gin.Context) {
 	result, err := h.Filings.RefreshTarget(c.Request.Context(), uintParam(c, "id"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListWatchTargetSyncDetails(c *gin.Context) {
 	details, err := h.Filings.ListTargetSyncDetails(c.Request.Context(), uintParam(c, "id"), 3)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, details)
+	respond(c, details, err)
 }
 
 func (h *AppHandler) ListFilings(c *gin.Context) {
@@ -1951,29 +1714,17 @@ func (h *AppHandler) ListFilings(c *gin.Context) {
 		}
 	}
 	result, err := h.Filings.List(c.Request.Context(), filter)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetFiling(c *gin.Context) {
 	filing, err := h.Filings.Get(c.Request.Context(), uintParam(c, "id"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, filing)
+	respond(c, filing, err)
 }
 
 func (h *AppHandler) RefreshFilings(c *gin.Context) {
 	result, err := h.Filings.Refresh(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetIPORadarHealth(c *gin.Context) {
@@ -1982,11 +1733,7 @@ func (h *AppHandler) GetIPORadarHealth(c *gin.Context) {
 		return
 	}
 	result, err := h.IPO.Health(c.Request.Context(), time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListIPORadarFilings(c *gin.Context) {
@@ -2004,11 +1751,7 @@ func (h *AppHandler) ListIPORadarFilings(c *gin.Context) {
 		Page:        page,
 		PageSize:    pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListIPOCompanies(c *gin.Context) {
@@ -2048,11 +1791,7 @@ func (h *AppHandler) ListIPOCompanies(c *gin.Context) {
 		Page:         page,
 		PageSize:     pageSize,
 	}, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListIPOCalendarEvents(c *gin.Context) {
@@ -2067,11 +1806,7 @@ func (h *AppHandler) ListIPOCalendarEvents(c *gin.Context) {
 		Page:        page,
 		PageSize:    pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListIPOOfferingEvents(c *gin.Context) {
@@ -2081,11 +1816,7 @@ func (h *AppHandler) ListIPOOfferingEvents(c *gin.Context) {
 	}
 	page, pageSize := pageParams(c)
 	result, err := h.IPO.ListOfferingEvents(c.Request.Context(), c.Param("cik"), page, pageSize)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) SetIPOCompanyFollow(c *gin.Context) {
@@ -2101,11 +1832,7 @@ func (h *AppHandler) SetIPOCompanyFollow(c *gin.Context) {
 		return
 	}
 	result, err := h.IPO.SetCompanyFollow(c.Request.Context(), c.Param("cik"), input.Followed, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpdateIPOCompanyOverride(c *gin.Context) {
@@ -2119,11 +1846,7 @@ func (h *AppHandler) UpdateIPOCompanyOverride(c *gin.Context) {
 		return
 	}
 	result, err := h.IPO.UpsertCompanyOverride(c.Request.Context(), c.Param("cik"), input)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RefreshIPORadar(c *gin.Context) {
@@ -2132,11 +1855,7 @@ func (h *AppHandler) RefreshIPORadar(c *gin.Context) {
 		return
 	}
 	result, err := h.IPO.Refresh(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ExportIPOCompaniesCSV(c *gin.Context) {
@@ -2238,20 +1957,12 @@ func (h *AppHandler) ListSyncRuns(c *gin.Context) {
 		Page:     page,
 		PageSize: pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListSyncRunDetails(c *gin.Context) {
 	details, err := h.Filings.ListSyncRunDetails(c.Request.Context(), uintParam(c, "id"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, details)
+	respond(c, details, err)
 }
 
 func (h *AppHandler) PreviewFilingCleanup(c *gin.Context) {
@@ -2261,11 +1972,7 @@ func (h *AppHandler) PreviewFilingCleanup(c *gin.Context) {
 		return
 	}
 	preview, err := h.Filings.CleanupPreview(c.Request.Context(), days, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, preview)
+	respond(c, preview, err)
 }
 
 func (h *AppHandler) CleanupFilings(c *gin.Context) {
@@ -2291,11 +1998,7 @@ func (h *AppHandler) PreviewLifecycleCleanup(c *gin.Context) {
 		return
 	}
 	preview, err := h.Lifecycle.Preview(c.Request.Context(), time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, preview)
+	respond(c, preview, err)
 }
 
 func (h *AppHandler) CleanupLifecycle(c *gin.Context) {
@@ -2316,11 +2019,7 @@ func (h *AppHandler) CleanupLifecycle(c *gin.Context) {
 
 func (h *AppHandler) ListSystemConfigs(c *gin.Context) {
 	configs, err := h.Configs.List(c.Request.Context(), c.Query("category"), true)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, configs)
+	respond(c, configs, err)
 }
 
 func (h *AppHandler) UpdateSystemConfigs(c *gin.Context) {
@@ -2340,20 +2039,12 @@ func (h *AppHandler) UpdateSystemConfigs(c *gin.Context) {
 		}
 	}
 	configs, err := h.Configs.List(c.Request.Context(), "", true)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, configs)
+	respond(c, configs, err)
 }
 
 func (h *AppHandler) GetTelegramConfig(c *gin.Context) {
 	configs, err := h.Configs.List(c.Request.Context(), "telegram", true)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, configs)
+	respond(c, configs, err)
 }
 
 func (h *AppHandler) UpdateTelegramConfig(c *gin.Context) {
@@ -2420,11 +2111,7 @@ func (h *AppHandler) ListOperationLogs(c *gin.Context) {
 		Page:       page,
 		PageSize:   pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListNotificationLogs(c *gin.Context) {
@@ -2435,11 +2122,7 @@ func (h *AppHandler) ListNotificationLogs(c *gin.Context) {
 		Page:     page,
 		PageSize: pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListNotificationBatches(c *gin.Context) {
@@ -2459,30 +2142,18 @@ func (h *AppHandler) ListNotificationBatches(c *gin.Context) {
 		}
 	}
 	result, err := h.NotificationBatch.List(c.Request.Context(), filter)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListNotificationBatchItems(c *gin.Context) {
 	page, pageSize := pageParams(c)
 	result, err := h.NotificationBatch.ListItems(c.Request.Context(), uintParam(c, "id"), page, pageSize)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) RequeueNotificationBatch(c *gin.Context) {
 	batch, err := h.NotificationBatch.Requeue(c.Request.Context(), uintParam(c, "id"), time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, batch)
+	respond(c, batch, err)
 }
 
 func (h *AppHandler) RequeueFailedNotificationBatches(c *gin.Context) {
@@ -2497,20 +2168,12 @@ func (h *AppHandler) RequeueFailedNotificationBatches(c *gin.Context) {
 		input.Limit = 100
 	}
 	result, err := h.NotificationBatch.RequeueFailed(c.Request.Context(), time.Now().UTC(), input.Limit)
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListTaskConfigs(c *gin.Context) {
 	tasks, err := h.Tasks.List(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, tasks)
+	respond(c, tasks, err)
 }
 
 // ListTaskExecutions returns the common scheduler history. Small-cap
@@ -2524,11 +2187,7 @@ func (h *AppHandler) ListTaskExecutions(c *gin.Context) {
 		Page:     page,
 		PageSize: pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) UpdateTaskConfig(c *gin.Context) {
@@ -2608,11 +2267,7 @@ func (h *AppHandler) RunTask(c *gin.Context) {
 		}
 	}
 	result, err := h.Filings.Refresh(context.Background())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListHealth(c *gin.Context) {
@@ -2975,11 +2630,7 @@ func (h *AppHandler) VerifyLatestSQLiteBackup(c *gin.Context) {
 		return
 	}
 	result, err := h.Backup.VerifyLatest(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) CheckSQLiteRecoveryReadiness(c *gin.Context) {
@@ -2988,11 +2639,7 @@ func (h *AppHandler) CheckSQLiteRecoveryReadiness(c *gin.Context) {
 		return
 	}
 	result, err := h.Backup.CheckRecoveryReadiness(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 // CompactSQLiteDatabases is an explicitly manual, low-traffic maintenance
@@ -3007,11 +2654,7 @@ func (h *AppHandler) CompactSQLiteDatabases(c *gin.Context) {
 	if h.Audit != nil {
 		_ = h.Audit.Record(c.Request.Context(), "local_user", "compact", "sqlite_databases", "manual", nil, result)
 	}
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) GetLatestSQLiteCompaction(c *gin.Context) {
@@ -3020,11 +2663,7 @@ func (h *AppHandler) GetLatestSQLiteCompaction(c *gin.Context) {
 		return
 	}
 	result, err := h.Backup.LatestCompaction(c.Request.Context())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 type filesystemUsageSnapshot struct {

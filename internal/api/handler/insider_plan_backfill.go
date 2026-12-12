@@ -79,11 +79,7 @@ func (h *AppHandler) BackfillInsiderTradingPlans(c *gin.Context) {
 		return
 	}
 	result, err := h.backfillInsiderPlanHistory(context.WithoutCancel(c.Request.Context()), client, scopeTickers, time.Now().UTC())
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) backfillInsiderPlanHistory(ctx context.Context, client insiderPlanBackfillSEC, scopeTickers []string, now time.Time) (insiderPlanBackfillResult, error) {

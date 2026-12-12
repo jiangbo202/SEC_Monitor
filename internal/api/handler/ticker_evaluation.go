@@ -101,11 +101,7 @@ func (h *AppHandler) EvaluateTicker(c *gin.Context) {
 		}
 	}
 	result, err := h.discoverySyncService().EvaluateTicker(context.WithoutCancel(c.Request.Context()), service.TickerEvaluationRequest{Ticker: ticker, CIK: resolved.CIK, CompanyName: resolved.CompanyName, TargetType: resolved.TargetType})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) beginTickerEvaluation(ticker string) bool {
@@ -200,20 +196,12 @@ func (h *AppHandler) ListTickerEvaluations(c *gin.Context) {
 	result, err := discovery.ListTickerEvaluations(c.Request.Context(), h.DiscoveryDB, discovery.TickerEvaluationFilter{
 		SummaryOnly: c.Query("view") == "summary", Ticker: c.Query("ticker"), EntryTrigger: c.Query("entry_trigger"), SortBy: c.Query("sort_by"), SortOrder: c.Query("sort_order"), Page: page, PageSize: pageSize,
 	})
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }
 
 func (h *AppHandler) ListTickerEvaluationEntryTriggers(c *gin.Context) {
 	items, err := discovery.ListTickerEvaluationEntryTriggers(c.Request.Context(), h.DiscoveryDB, c.Query("ticker"))
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, items)
+	respond(c, items, err)
 }
 
 func (h *AppHandler) GetTickerEvaluation(c *gin.Context) {
@@ -230,9 +218,5 @@ func (h *AppHandler) GetTickerEvaluation(c *gin.Context) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = service.ErrNotFound
 	}
-	if err != nil {
-		Error(c, err)
-		return
-	}
-	OK(c, result)
+	respond(c, result, err)
 }

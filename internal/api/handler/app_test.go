@@ -31,6 +31,20 @@ type fundOnlySECClient struct{ fakeSECClient }
 
 type fakeDiscoveryRunner struct{}
 
+type blockingAsyncDiscoveryRunner struct {
+	fakeDiscoveryRunner
+	release <-chan struct{}
+}
+
+func (r blockingAsyncDiscoveryRunner) SyncSecurityUniverse(ctx context.Context) (discovery.UniverseBatch, error) {
+	select {
+	case <-r.release:
+		return r.fakeDiscoveryRunner.SyncSecurityUniverse(ctx)
+	case <-ctx.Done():
+		return discovery.UniverseBatch{}, ctx.Err()
+	}
+}
+
 func (fakeDiscoveryRunner) SyncSecurityUniverse(context.Context) (discovery.UniverseBatch, error) {
 	return discovery.UniverseBatch{BatchID: "ops-security", Kind: discovery.BatchKindSecurity, Status: discovery.BatchStatusPublished}, nil
 }
@@ -347,6 +361,43 @@ func TestAppHandlerListsDiscoveryCandidates(t *testing.T) {
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ticker":"ACME"`) || !strings.Contains(rec.Body.String(), `"total_score":80`) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	readAgain := func() *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/discovery/candidates?grade=A", nil))
+		return response
+	}
+	warmed, repeated := readAgain(), readAgain()
+	if repeated.Header().Get("X-Candidate-Page-Cache") != "hit" || repeated.Body.String() != warmed.Body.String() {
+		t.Fatalf("cached response differs: headers=%v", repeated.Header())
+	}
+	if err := discoveryDB.Model(&discovery.CandidateScoreSnapshot{}).Where("batch_id = ?", batch.BatchID).Update("total_score", 91).Error; err != nil {
+		t.Fatal(err)
+	}
+	repeated = httptest.NewRecorder()
+	r.ServeHTTP(repeated, httptest.NewRequest(http.MethodGet, "/discovery/candidates?grade=A", nil))
+	if repeated.Code != http.StatusOK || repeated.Header().Get("X-Candidate-Page-Cache") != "miss" || !strings.Contains(repeated.Body.String(), `"total_score":91`) {
+		t.Fatalf("write was not reflected in candidate page: status=%d body=%s", repeated.Code, repeated.Body.String())
+	}
+	// Publish another batch through database/sql to bypass ORM invalidation,
+	// as a separate discovery-sync process would.
+	newBatch := discovery.UniverseBatch{BatchID: "replacement", Kind: discovery.BatchKindPrescreen, Status: discovery.BatchStatusPublished}
+	if err := discoveryDB.Create(&newBatch).Error; err != nil {
+		t.Fatal(err)
+	}
+	repeated = httptest.NewRecorder()
+	r.ServeHTTP(repeated, httptest.NewRequest(http.MethodGet, "/discovery/candidates?grade=A", nil))
+	sqlDB, err := discoveryDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.Exec("UPDATE current_batch_pointers SET batch_id = ? WHERE kind = ?", newBatch.BatchID, discovery.BatchKindPrescreen); err != nil {
+		t.Fatal(err)
+	}
+	repeated = httptest.NewRecorder()
+	r.ServeHTTP(repeated, httptest.NewRequest(http.MethodGet, "/discovery/candidates?grade=A", nil))
+	if repeated.Code != http.StatusOK || !strings.Contains(repeated.Body.String(), `"total":0`) {
+		t.Fatalf("new batch was not reflected in candidate page: status=%d body=%s", repeated.Code, repeated.Body.String())
 	}
 }
 
@@ -766,6 +817,60 @@ func TestAppHandlerDiscoveryCandidateOperations(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"published"`) {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("async refresh returns its lease and survives request cancellation", func(t *testing.T) {
+		sqlDB, err := discoveryDB.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		release := make(chan struct{})
+		defer func() {
+			if release != nil {
+				close(release)
+			}
+		}()
+		h.DiscoverySync = service.NewDiscoverySyncService(h.DiscoveryDB, config.DiscoveryConfig{}).
+			WithRunner(blockingAsyncDiscoveryRunner{release: release})
+		r.GET("/discovery/sync-runs/:id", h.GetDiscoverySyncRun)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		request := httptest.NewRequest(http.MethodPost, "/discovery/candidates/refresh?async=true", nil).WithContext(ctx)
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, request)
+		cancel()
+		var payload struct {
+			Data discovery.DiscoverySyncRun `json:"data"`
+		}
+		if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &payload) != nil || payload.Data.ID == 0 {
+			t.Fatalf("expected a persisted workflow ID: status=%d, body=%s", response.Code, response.Body.String())
+		}
+		duplicate := httptest.NewRecorder()
+		r.ServeHTTP(duplicate, httptest.NewRequest(http.MethodPost, "/discovery/candidates/refresh?async=true", nil))
+		if duplicate.Code != http.StatusConflict {
+			t.Fatalf("expected duplicate refresh to return 409, got %d: %s", duplicate.Code, duplicate.Body.String())
+		}
+		done := time.After(5 * time.Second)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		close(release)
+		release = nil
+		for {
+			select {
+			case <-done:
+				t.Fatal("background refresh did not complete")
+			case <-ticker.C:
+				status := httptest.NewRecorder()
+				r.ServeHTTP(status, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/discovery/sync-runs/%d", payload.Data.ID), nil))
+				if status.Code != http.StatusOK {
+					t.Fatalf("workflow lookup status=%d: %s", status.Code, status.Body.String())
+				}
+				if strings.Contains(status.Body.String(), `"status":"published"`) {
+					return
+				}
+			}
 		}
 	})
 }

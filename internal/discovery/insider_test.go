@@ -6,11 +6,66 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestSECForm4ReusesCompletedFilingSetAcrossBatches(t *testing.T) {
+	const cik = "0000001234"
+	asOf := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
+	cache := t.TempDir()
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return responseForRequest(req, http.StatusOK, `<ownershipDocument><documentType>4</documentType><issuer><issuerCik>0000001234</issuerCik></issuer></ownershipDocument>`), nil
+	})}
+	source := SECForm4InsiderSource{Downloader: &Downloader{Client: client, CacheDir: cache, MaxBytes: 1024}}
+	record := SecuritySourceRecord{CIK: cik, FilingMetadata: []FilingMetadata{{
+		CIK: cik, Accession: "0000001234-26-000001", Form: "4", PrimaryDocument: "form4.xml", FiledAt: asOf.AddDate(0, 0, -1),
+	}}}
+	load := func(at time.Time, version string) InsiderCoverage {
+		t.Helper()
+		_, coverage, _, err := source.LoadInsiderTransactionsWithMetadata(context.Background(), []SecuritySourceRecord{record},
+			testSourceVersion("metadata", version, at), map[string]struct{}{cik: {}}, at)
+		if err != nil || len(coverage) != 1 {
+			t.Fatalf("coverage = %+v, %v", coverage, err)
+		}
+		return coverage[0]
+	}
+	first := load(asOf, "original")
+	if calls != 1 || first.ParsedDocuments != 1 {
+		t.Fatalf("initial decode = %+v, network calls = %d", first, calls)
+	}
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			if err := os.Remove(filepath.Join(cache, entry.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tomorrow := asOf.AddDate(0, 0, 1)
+	reused := load(tomorrow, "unrelated metadata changed")
+	if calls != 1 || reused.ParsedDocuments != 1 || !reused.CheckedAt.Equal(tomorrow) {
+		t.Fatalf("reused decode = %+v, network calls = %d", reused, calls)
+	}
+	record.FilingMetadata[0].PrimaryDocument = "amended.xml"
+	changed := load(tomorrow, "document changed")
+	if calls != 2 || changed.ParsedDocuments != 1 {
+		t.Fatalf("changed decode = %+v, network calls = %d", changed, calls)
+	}
+	expired := load(asOf.AddDate(0, 0, 190), "filing expired")
+	if calls != 2 || expired.EligibleFilings != 0 {
+		t.Fatalf("expired decode = %+v, network calls = %d", expired, calls)
+	}
+}
 
 func TestParseForm4OwnershipXMLQualifiesKeyRoleOpenMarketPurchase(t *testing.T) {
 	xml := `<ownershipDocument>
@@ -614,6 +669,50 @@ func TestSECForm4InsiderSourceResumesFromCompletedIssuerChunk(t *testing.T) {
 	}
 	if secondCalls != 1 {
 		t.Fatalf("retry HTTP calls=%d want=1; completed first chunk was not resumed", secondCalls)
+	}
+}
+
+func TestSECForm4ParallelIssuersKeepTheSameSourceDigest(t *testing.T) {
+	asOf := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	metadata := testSourceVersion("metadata", "parallel-form4", asOf)
+	records := make([]SecuritySourceRecord, 0, 2)
+	allowed := map[string]struct{}{}
+	for i := 1; i <= 2; i++ {
+		cik := fmt.Sprintf("%010d", i)
+		records = append(records, SecuritySourceRecord{CIK: cik, FilingMetadata: []FilingMetadata{{
+			CIK: cik, Accession: fmt.Sprintf("%010d-26-000001", i), Form: "4",
+			PrimaryDocument: "form4.xml", FiledAt: asOf.AddDate(0, 0, -1),
+		}}})
+		allowed[cik] = struct{}{}
+	}
+	load := func(workers int) SourceVersion {
+		t.Helper()
+		secondRequest := make(chan struct{})
+		client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			cik, _ := strconv.Atoi(strings.Split(request.URL.Path, "/")[4])
+			if workers > 1 && cik == 1 {
+				select {
+				case <-secondRequest:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+			} else if cik == 2 {
+				close(secondRequest)
+			}
+			body := fmt.Sprintf(`<ownershipDocument><documentType>4</documentType><issuer><issuerCik>%010d</issuerCik></issuer></ownershipDocument>`, cik)
+			return responseForRequest(request, http.StatusOK, body), nil
+		})}
+		source := SECForm4InsiderSource{IssuerWorkers: workers, Downloader: &Downloader{Client: client, CacheDir: t.TempDir(), MaxBytes: 1024}}
+		_, coverage, version, err := source.LoadInsiderTransactionsWithMetadata(ctx, records, metadata, allowed, asOf)
+		if err != nil || len(coverage) != 2 || coverage[0].ParsedDocuments != 1 || coverage[1].ParsedDocuments != 1 {
+			t.Fatalf("workers=%d coverage=%+v error=%v", workers, coverage, err)
+		}
+		return version
+	}
+	if serial, parallel := load(1), load(2); serial != parallel {
+		t.Fatalf("parallel source digest differs: serial=%+v parallel=%+v", serial, parallel)
 	}
 }
 

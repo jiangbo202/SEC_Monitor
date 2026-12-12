@@ -17,10 +17,6 @@ type CandidateMarketQuality struct {
 	Status              string  `json:"status"`
 }
 
-func hydrateCandidateMarketQuality(ctx context.Context, db *gorm.DB, items []CandidateScoreResult) error {
-	return hydrateCandidateMarketQualityWithPolicy(ctx, db, items, DefaultSmallCapPolicy())
-}
-
 func hydrateCandidateMarketQualityWithPolicy(ctx context.Context, db *gorm.DB, items []CandidateScoreResult, policy SmallCapPolicy) error {
 	priceHistories, err := candidateTechnicalPriceHistories(ctx, db, items, technicalMinimumSamples)
 	if err != nil {
@@ -28,10 +24,6 @@ func hydrateCandidateMarketQualityWithPolicy(ctx context.Context, db *gorm.DB, i
 	}
 	hydrateCandidateMarketQualityFromPriceHistoriesWithPolicy(items, priceHistories, policy)
 	return nil
-}
-
-func hydrateCandidateMarketQualityFromPriceHistories(items []CandidateScoreResult, priceHistories map[uint][]PriceSnapshot) {
-	hydrateCandidateMarketQualityFromPriceHistoriesWithPolicy(items, priceHistories, DefaultSmallCapPolicy())
 }
 
 func hydrateCandidateMarketQualityFromPriceHistoriesWithPolicy(items []CandidateScoreResult, priceHistories map[uint][]PriceSnapshot, policy SmallCapPolicy) {

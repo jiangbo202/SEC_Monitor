@@ -709,11 +709,6 @@ func (s *AIAnalysisService) callOpenAICompatible(ctx context.Context, provider A
 	return result.Content, err
 }
 
-func (s *AIAnalysisService) callOpenAICompatibleWithPrompts(ctx context.Context, provider AIProviderConfig, systemPrompt, userPrompt string) (string, error) {
-	result, err := s.callStructuredAIAnalysis(ctx, provider, systemPrompt, userPrompt)
-	return result.Content, err
-}
-
 func isDeepSeekProvider(provider AIProviderConfig) bool {
 	return strings.Contains(strings.ToLower(provider.APIBaseURL), "deepseek.com") || strings.HasPrefix(strings.ToLower(provider.Model), "deepseek-v4")
 }

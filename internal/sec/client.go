@@ -179,7 +179,7 @@ func NewHTTPClientWithPolicy(baseURL string, userAgent string, timeout time.Dura
 		CompanyTickersExchangeURL: "https://www.sec.gov/files/company_tickers_exchange.json",
 		CurrentFilingsURL:         "https://www.sec.gov/cgi-bin/browse-edgar",
 		UserAgent:                 userAgent,
-		Client:                    &http.Client{Timeout: timeout},
+		Client:                    &http.Client{Timeout: timeout, Transport: EDGARTransport()},
 		RequestPolicy:             policy,
 		pacer:                     &requestPacer{interval: interval},
 	}
@@ -326,6 +326,29 @@ type requestPacer struct {
 	mu       sync.Mutex
 	nextAt   time.Time
 	interval time.Duration
+}
+
+type edgarTransport struct {
+	pacer requestPacer
+}
+
+// Share one EDGAR budget per process across the filing reader and archive
+// downloader. Five starts per second leave room for one local CLI process to
+// run alongside the server under SEC's ten-per-second fair-access limit.
+var edgarHTTPTransport = &edgarTransport{pacer: requestPacer{interval: time.Second / 5}}
+
+func EDGARTransport() http.RoundTripper {
+	return edgarHTTPTransport
+}
+
+func (transport *edgarTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	host := strings.ToLower(request.URL.Hostname())
+	if host == "sec.gov" || strings.HasSuffix(host, ".sec.gov") {
+		if err := transport.pacer.wait(request.Context()); err != nil {
+			return nil, err
+		}
+	}
+	return http.DefaultTransport.RoundTrip(request)
 }
 
 func (p *requestPacer) wait(ctx context.Context) error {

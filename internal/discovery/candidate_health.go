@@ -522,19 +522,3 @@ func insiderLineageVersions(ctx context.Context, db *gorm.DB, batch UniverseBatc
 	}
 	return nil, fmt.Errorf("insider batch lineage exceeds 64 generations")
 }
-
-func sourceVersionsContainPrefix(payload, prefix string) (bool, error) {
-	if strings.TrimSpace(payload) == "" {
-		return false, nil
-	}
-	var versions []SourceVersion
-	if err := json.Unmarshal([]byte(payload), &versions); err != nil {
-		return false, fmt.Errorf("decode source versions: %w", err)
-	}
-	for _, version := range versions {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(version.Source)), strings.ToLower(prefix)) {
-			return true, nil
-		}
-	}
-	return false, nil
-}

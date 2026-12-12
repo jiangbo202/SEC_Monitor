@@ -46,6 +46,28 @@ func TestMarketCalendarTradingDays(t *testing.T) {
 	}
 }
 
+func TestLatestCompletedTradingDateAroundHalfSessionAndWeekend(t *testing.T) {
+	db := openMigratedTestDatabase(t)
+	calendar, err := NewDatabaseMarketCalendar(db, DefaultNYSECalendarVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		now  string
+		want string
+	}{
+		{"2026-11-27T12:59:59-05:00", "2026-11-25"},
+		{"2026-11-27T16:14:59-05:00", "2026-11-25"},
+		{"2026-11-27T16:15:00-05:00", "2026-11-27"},
+		{"2026-11-29T20:00:00-05:00", "2026-11-27"},
+	} {
+		day, err := LatestCompletedTradingDate(context.Background(), calendar, parseCalendarTime(t, test.now))
+		if err != nil || day.Format(time.DateOnly) != test.want {
+			t.Errorf("%s: got %s, %v; want %s", test.now, day.Format(time.DateOnly), err, test.want)
+		}
+	}
+}
+
 func TestMarketCalendarCivilDateDoesNotShiftToPriorNewYorkDate(t *testing.T) {
 	db := openMigratedTestDatabase(t)
 	calendar, err := NewDatabaseMarketCalendar(db, DefaultNYSECalendarVersion)

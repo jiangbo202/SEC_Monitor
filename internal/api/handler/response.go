@@ -14,6 +14,14 @@ func OK(c *gin.Context, data any) {
 	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": data})
 }
 
+func respond(c *gin.Context, data any, err error) {
+	if err != nil {
+		Error(c, err)
+		return
+	}
+	OK(c, data)
+}
+
 func Created(c *gin.Context, data any) {
 	c.JSON(http.StatusCreated, gin.H{"code": 0, "message": "ok", "data": data})
 }

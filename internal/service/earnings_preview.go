@@ -711,37 +711,6 @@ type earningsCalendarEvent struct {
 	Currency string
 }
 
-func loadLongbridgeEarningsEvents(ctx context.Context, client longbridgeEarningsClient, now time.Time, lookaheadDays, maxPages int) ([]earningsCalendarEvent, bool, error) {
-	start, end := now.Format(time.DateOnly), now.AddDate(0, 0, lookaheadDays).Format(time.DateOnly)
-	market := "US"
-	events := make([]earningsCalendarEvent, 0)
-	seenPages := map[string]bool{}
-	for page := 0; page < maxPages; page++ {
-		response, err := client.FinanceCalendar(ctx, lbcalendar.CalendarCategoryReport, start, end, &market)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, group := range response.List {
-			for _, item := range group.Infos {
-				if ticker := normalizeEarningsTicker(item.Symbol); ticker != "" {
-					reportAt, ok := parseLongbridgeEventDate(item.Date, item.Datetime, group.Date)
-					if !ok {
-						continue
-					}
-					events = append(events, earningsCalendarEvent{ID: strings.TrimSpace(item.ID), Ticker: ticker, ReportAt: reportAt, Session: firstNonEmpty(item.FinancialMarketTime, item.DateType), Content: item.Content, Currency: item.Currency})
-				}
-			}
-		}
-		next := strings.TrimSpace(response.NextDate)
-		if next == "" || next > end || seenPages[next] {
-			return events, true, nil
-		}
-		seenPages[next] = true
-		start = next
-	}
-	return events, false, nil
-}
-
 func normalizeEarningsTicker(value string) string {
 	value = strings.ToUpper(strings.TrimSpace(value))
 	return strings.TrimSuffix(value, ".US")

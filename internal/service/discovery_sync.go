@@ -13,6 +13,7 @@ import (
 	"sec_monitor/internal/config"
 	"sec_monitor/internal/discovery"
 	"sec_monitor/internal/model"
+	"sec_monitor/internal/sec"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -142,7 +143,7 @@ func (s *DiscoverySyncService) EvaluateTicker(ctx context.Context, request Ticke
 		timeout = time.Hour
 	}
 	downloader := newDiscoveryDownloader(cfg, timeout)
-	bulk := discovery.SECBulkSource{Downloader: downloader, TickerURL: cfg.SECTickerExchangeURL, SubmissionsURL: cfg.SECSubmissionsURL, CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: discovery.ZIPParseLimits{MaxEntries: 1_000_000, MaxEntryBytes: 512 << 20, MaxTotalBytes: 64 << 30}, CacheTTL: discoveryCacheTTL(cfg)}
+	bulk := discovery.SECBulkSource{Downloader: downloader, TickerURL: cfg.SECTickerExchangeURL, SubmissionsURL: cfg.SECSubmissionsURL, CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: discoverySECBulkZIPLimits(), CacheTTL: discoveryCacheTTL(cfg)}
 	issuer, err := bulk.LoadIncrementalIssuerData(ctx, []discovery.SecuritySourceRecord{{CIK: strings.TrimSpace(request.CIK), Ticker: ticker, ProviderTicker: ticker, CompanyName: request.CompanyName, MappingStatus: discovery.MappingStatusCurrent}})
 	if err != nil {
 		return discovery.TickerEvaluationResult{}, fmt.Errorf("load SEC issuer facts: %w", err)
@@ -979,22 +980,6 @@ func (s *DiscoverySyncService) autoRefreshLongbridgeAnalystRatings(ctx context.C
 	return result
 }
 
-func (s *DiscoverySyncService) autoRefreshLongbridgeCandidateMarketResearch(ctx context.Context) discovery.CandidateMarketResearchSyncResult {
-	if s == nil || s.db == nil {
-		return discovery.CandidateMarketResearchSyncResult{Skipped: true, Message: "P1 候选研究同步服务未配置"}
-	}
-	cfg, err := s.appliedDiscoveryConfig(ctx)
-	if err != nil {
-		return discovery.CandidateMarketResearchSyncResult{Failed: 1, Message: err.Error(), Warnings: []string{}}
-	}
-	result, err := discovery.SyncCurrentCandidateLongbridgeMarketResearch(ctx, s.db, cfg)
-	if err != nil {
-		result.Failed++
-		result.Message = err.Error()
-	}
-	return result
-}
-
 type DiscoveryFinancialRefreshResult struct {
 	Events       int `json:"events"`
 	Companies    int `json:"companies"`
@@ -1082,36 +1067,35 @@ func (s *DiscoverySyncService) RecoverOrphanedRunsAtStartup(ctx context.Context)
 func (s *DiscoverySyncService) recoverRunningDiscoveryRuns(ctx context.Context, now time.Time, updatedBefore *time.Time, message string) (int64, error) {
 	var recovered int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var staleRuns []discovery.DiscoverySyncRun
-		query := tx.Where("status = ?", "running")
-		if updatedBefore != nil {
-			query = query.Where("updated_at < ?", *updatedBefore)
-		}
-		if err := query.Find(&staleRuns).Error; err != nil {
-			return err
-		}
-		if len(staleRuns) == 0 {
-			return nil
-		}
-		runIDs := make([]uint, 0, len(staleRuns))
-		for _, run := range staleRuns {
-			runIDs = append(runIDs, run.ID)
-		}
-		result := tx.Model(&discovery.DiscoverySyncRun{}).
-			Where("id IN ?", runIDs).
-			Updates(map[string]any{"status": DiscoverySyncRunStatusFailed, "phase": "failed", "completed_at": now, "updated_at": now, "error_message": message})
-		if result.Error != nil {
-			return result.Error
-		}
-		recovered = result.RowsAffected
-		if recovered == 0 {
-			return nil
-		}
-		return tx.Model(&discovery.DiscoverySyncStep{}).
-			Where("status = ? AND run_id IN ?", "running", runIDs).
-			Updates(map[string]any{"status": "failed", "completed_at": now, "updated_at": now, "message": message}).Error
+		var err error
+		recovered, err = closeInterruptedDiscoveryRuns(tx, now, updatedBefore, message)
+		return err
 	})
-	return recovered, err
+	if err != nil {
+		return 0, err
+	}
+	return recovered, nil
+}
+
+// closeInterruptedDiscoveryRuns updates workflow and step state in the caller's transaction.
+func closeInterruptedDiscoveryRuns(tx *gorm.DB, now time.Time, updatedBefore *time.Time, message string) (int64, error) {
+	var runIDs []uint
+	query := tx.Model(&discovery.DiscoverySyncRun{}).Where("status = ?", "running")
+	if updatedBefore != nil {
+		query = query.Where("updated_at < ?", *updatedBefore)
+	}
+	if err := query.Pluck("id", &runIDs).Error; err != nil || len(runIDs) == 0 {
+		return 0, err
+	}
+	result := tx.Model(&discovery.DiscoverySyncRun{}).Where("id IN ?", runIDs).
+		Updates(map[string]any{"status": DiscoverySyncRunStatusFailed, "phase": "failed", "completed_at": now, "updated_at": now, "error_message": message})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	err := tx.Model(&discovery.DiscoverySyncStep{}).
+		Where("status = ? AND run_id IN ?", "running", runIDs).
+		Updates(map[string]any{"status": "failed", "completed_at": now, "updated_at": now, "message": message}).Error
+	return result.RowsAffected, err
 }
 
 func (s *DiscoverySyncService) WithConfigService(configs *ConfigService) *DiscoverySyncService {
@@ -1144,11 +1128,41 @@ func (s *DiscoverySyncService) Run(ctx context.Context) (DiscoverySyncResult, er
 	if s == nil || s.db == nil {
 		return DiscoverySyncResult{}, errors.New("discovery sync service is not configured")
 	}
-	planDiscoveryStartedAt := time.Now().UTC()
 	run, err := s.startDiscoverySyncRun("full")
 	if err != nil {
 		return DiscoverySyncResult{}, err
 	}
+	return s.runFullDiscovery(ctx, run)
+}
+
+// StartFullDiscovery reserves the same durable lease used by scheduled and
+// synchronous runs before returning the workflow ID to a polling client.
+func (s *DiscoverySyncService) StartFullDiscovery(ctx context.Context) (discovery.DiscoverySyncRun, error) {
+	if s == nil || s.db == nil {
+		return discovery.DiscoverySyncRun{}, errors.New("discovery sync service is not configured")
+	}
+	run, err := s.startDiscoverySyncRun("full")
+	if err != nil {
+		return run, err
+	}
+	go func() {
+		defer func() {
+			if recover() != nil {
+				err := errors.New("候选同步后台任务异常中止")
+				s.finishDiscoverySyncRun(run.ID, DiscoverySyncRunStatusFailed, "failed", "", "", err)
+				log.Printf("discovery sync worker panicked: run=%d", run.ID)
+			}
+		}()
+		if _, err := s.runFullDiscovery(context.WithoutCancel(ctx), run); err != nil {
+			log.Printf("discovery sync worker failed: run=%d error=%s", run.ID, SanitizeSensitiveError(err.Error()))
+		}
+	}()
+	return run, nil
+}
+
+func (s *DiscoverySyncService) runFullDiscovery(ctx context.Context, run discovery.DiscoverySyncRun) (DiscoverySyncResult, error) {
+	planDiscoveryStartedAt := run.StartedAt
+	ctx = discovery.WithDiscoverySyncRun(ctx, run.ID)
 	stopHeartbeat := s.heartbeatDiscoverySyncRun(run.ID)
 	defer stopHeartbeat()
 	prepareStep := s.startDiscoverySyncStep(run.ID, "prepare", "准备运行配置与缓存清理")
@@ -1246,63 +1260,70 @@ func (s *DiscoverySyncService) Run(ctx context.Context) (DiscoverySyncResult, er
 	if resume.MarketBatch.BatchID == "" {
 		s.finishDiscoverySyncStep(marketStep.ID, "completed", marketBatch.RecordCount, nil)
 	}
+	return s.finishPublishedDiscovery(ctx, run.ID, result, true)
+}
+
+func (s *DiscoverySyncService) finishPublishedDiscovery(ctx context.Context, runID uint, result DiscoverySyncResult, replayPriceAction bool) (DiscoverySyncResult, error) {
 	result.Status = DiscoverySyncStatusPublished
-	s.updateDiscoverySyncRun(run.ID, "technical_history", securityBatch.BatchID, marketBatch.BatchID)
-	technicalStep := s.startDiscoverySyncStep(run.ID, "technical_history", "回填候选技术指标历史（非阻断）")
+	s.updateDiscoverySyncRun(runID, "technical_history", result.SecurityBatchID, result.MarketBatchID)
+	technicalStep := s.startDiscoverySyncStep(runID, "technical_history", "回填候选技术指标历史（非阻断）")
 	result.TechnicalHistoryWarmup = s.autoWarmTechnicalHistory(ctx)
 	if result.TechnicalHistoryWarmup.ErrorMessage != "" {
 		s.finishDiscoverySyncStep(technicalStep.ID, "warning", result.TechnicalHistoryWarmup.Result.PersistedCount, errors.New(result.TechnicalHistoryWarmup.ErrorMessage))
 	} else {
 		s.finishDiscoverySyncStep(technicalStep.ID, result.TechnicalHistoryWarmup.Status, result.TechnicalHistoryWarmup.Result.PersistedCount, nil)
 	}
-	priceActionStep := s.startDiscoverySyncStep(run.ID, "price_action_replay", "重算当前交易日价格行为周期（本地）")
-	if s.runner != nil {
-		s.finishDiscoverySyncStep(priceActionStep.ID, DiscoverySyncRunStatusSkipped, 0, nil)
-	} else {
-		result.PriceActionReplay, err = s.ReplayPriceActionCycleHistory(ctx)
-		if err != nil {
-			// Price-action conclusions are research derivatives. Preserve the
-			// published market batch and expose the failed local replay as a
-			// retryable warning instead of rolling back valid source facts.
-			s.finishDiscoverySyncStep(priceActionStep.ID, "warning", result.PriceActionReplay.PersistedCount, err)
-			log.Printf("discovery price-action replay warning: %v", err)
-		} else if result.PriceActionReplay.ProductStatus == "degraded" {
-			s.finishDiscoverySyncStep(priceActionStep.ID, "warning", result.PriceActionReplay.PersistedCount,
-				fmt.Errorf("价格周期仍有 %d 个滞后、%d 个缺失", result.PriceActionReplay.StaleCount, result.PriceActionReplay.MissingCount))
+	if replayPriceAction {
+		var err error
+		priceActionStep := s.startDiscoverySyncStep(runID, "price_action_replay", "重算当前交易日价格行为周期（本地）")
+		if s.runner != nil {
+			s.finishDiscoverySyncStep(priceActionStep.ID, DiscoverySyncRunStatusSkipped, 0, nil)
 		} else {
-			s.finishDiscoverySyncStep(priceActionStep.ID, "completed", result.PriceActionReplay.PersistedCount, nil)
+			result.PriceActionReplay, err = s.ReplayPriceActionCycleHistory(ctx)
+			if err != nil {
+				// Price-action conclusions are research derivatives. Preserve the
+				// published market batch and expose the failed local replay as a
+				// retryable warning instead of rolling back valid source facts.
+				s.finishDiscoverySyncStep(priceActionStep.ID, "warning", result.PriceActionReplay.PersistedCount, err)
+				log.Printf("discovery price-action replay warning: %v", err)
+			} else if result.PriceActionReplay.ProductStatus == "degraded" {
+				s.finishDiscoverySyncStep(priceActionStep.ID, "warning", result.PriceActionReplay.PersistedCount,
+					fmt.Errorf("价格周期仍有 %d 个滞后、%d 个缺失", result.PriceActionReplay.StaleCount, result.PriceActionReplay.MissingCount))
+			} else {
+				s.finishDiscoverySyncStep(priceActionStep.ID, "completed", result.PriceActionReplay.PersistedCount, nil)
+			}
 		}
 	}
 	s.recordCurrentCandidateTradeSetupHistory(ctx)
-	s.refreshCandidateSignalOutcomes(ctx, run.ID, securityBatch.BatchID, marketBatch.BatchID)
+	s.refreshCandidateSignalOutcomes(ctx, runID, result.SecurityBatchID, result.MarketBatchID)
 	s.createInAppCandidateEarningsReleases(ctx)
-	s.updateDiscoverySyncRun(run.ID, "company_profiles", securityBatch.BatchID, marketBatch.BatchID)
-	profileStep := s.startDiscoverySyncStep(run.ID, "company_profiles", "增量补充 Longbridge 公司资料（非阻断）")
+	s.updateDiscoverySyncRun(runID, "company_profiles", result.SecurityBatchID, result.MarketBatchID)
+	profileStep := s.startDiscoverySyncStep(runID, "company_profiles", "增量补充 Longbridge 公司资料（非阻断）")
 	profiles := s.autoRefreshLongbridgeCompanyProfiles(ctx)
 	if profiles.Failed > 0 {
 		s.finishDiscoverySyncStep(profileStep.ID, "warning", profiles.Fetched, errors.New(profiles.Message))
 	} else {
 		s.finishDiscoverySyncStep(profileStep.ID, "completed", profiles.Fetched, nil)
 	}
-	s.updateDiscoverySyncRun(run.ID, "analyst_ratings", securityBatch.BatchID, marketBatch.BatchID)
-	analystStep := s.startDiscoverySyncStep(run.ID, "analyst_ratings", "增量同步 Longbridge 分析师共识（非阻断）")
+	s.updateDiscoverySyncRun(runID, "analyst_ratings", result.SecurityBatchID, result.MarketBatchID)
+	analystStep := s.startDiscoverySyncStep(runID, "analyst_ratings", "增量同步 Longbridge 分析师共识（非阻断）")
 	analystRatings := s.autoRefreshLongbridgeAnalystRatings(ctx)
 	if analystRatings.Failed > 0 {
 		s.finishDiscoverySyncStep(analystStep.ID, "warning", analystRatings.Fetched, errors.New(analystRatings.Message))
 	} else {
 		s.finishDiscoverySyncStep(analystStep.ID, "completed", analystRatings.Fetched, nil)
 	}
-	summaryStep := s.startDiscoverySyncStep(run.ID, "publish_summary", "生成并归档候选日报与数据健康检查")
-	report, err := discovery.BuildAndPersistCandidateReportForBatch(ctx, s.db, marketBatch)
+	summaryStep := s.startDiscoverySyncStep(runID, "publish_summary", "生成并归档候选日报与数据健康检查")
+	report, err := discovery.BuildAndPersistCandidateReportForBatch(ctx, s.db, result.MarketBatch)
 	if err != nil {
 		s.finishDiscoverySyncStep(summaryStep.ID, "failed", 0, err)
-		s.finishDiscoverySyncRun(run.ID, DiscoverySyncRunStatusFailed, "failed", securityBatch.BatchID, marketBatch.BatchID, err)
+		s.finishDiscoverySyncRun(runID, DiscoverySyncRunStatusFailed, "failed", result.SecurityBatchID, result.MarketBatchID, err)
 		return result, err
 	}
 	result.Summary = report.Summary
 	result.Health = report.Health
 	s.finishDiscoverySyncStep(summaryStep.ID, "completed", result.Summary.TotalA+result.Summary.TotalB, nil)
-	s.finishDiscoverySyncRun(run.ID, DiscoverySyncStatusPublished, "completed", securityBatch.BatchID, marketBatch.BatchID, nil)
+	s.finishDiscoverySyncRun(runID, DiscoverySyncStatusPublished, "completed", result.SecurityBatchID, result.MarketBatchID, nil)
 	return result, err
 }
 
@@ -1340,7 +1361,7 @@ func (s *DiscoverySyncService) RefreshDirtyFinancials(ctx context.Context) (Disc
 	if timeout <= 0 {
 		timeout = time.Hour
 	}
-	source := discovery.SECBulkSource{Downloader: newDiscoveryDownloader(cfg, timeout), CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: discovery.ZIPParseLimits{MaxEntries: 1_000_000, MaxEntryBytes: 512 << 20, MaxTotalBytes: 64 << 30}, CacheTTL: discoveryCacheTTL(cfg)}
+	source := discovery.SECBulkSource{Downloader: newDiscoveryDownloader(cfg, timeout), CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: discoverySECBulkZIPLimits(), CacheTTL: discoveryCacheTTL(cfg)}
 	// A dirty event names specific issuers. Fetching their compact JSON facts is
 	// both fresher and dramatically cheaper than parsing companyfacts.zip.
 	facts, _, err := source.LoadIncrementalFinancialFacts(ctx, ciks)
@@ -1424,8 +1445,7 @@ func (s *DiscoverySyncService) discoverIncrementalListings(ctx context.Context) 
 		timeout = time.Hour
 	}
 	downloader := newDiscoveryDownloader(cfg, timeout)
-	limits := discovery.ZIPParseLimits{MaxEntries: 1_000_000, MaxEntryBytes: 512 << 20, MaxTotalBytes: 64 << 30}
-	sec := discovery.SECBulkSource{Downloader: downloader, TickerURL: cfg.SECTickerExchangeURL, SubmissionsURL: cfg.SECSubmissionsURL, CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: limits, CacheTTL: discoveryCacheTTL(cfg)}
+	sec := discovery.SECBulkSource{Downloader: downloader, TickerURL: cfg.SECTickerExchangeURL, SubmissionsURL: cfg.SECSubmissionsURL, CompanyFactsURL: cfg.SECCompanyFactsURL, Limits: discoverySECBulkZIPLimits(), CacheTTL: discoveryCacheTTL(cfg)}
 	metadata := discovery.CompositeSecurityMetadataSource{
 		Nasdaq:           discovery.NasdaqDirectorySource{Downloader: downloader, ListedURL: cfg.NasdaqListedURL, OtherURL: cfg.NasdaqOtherListedURL, CacheTTL: discoveryCacheTTL(cfg)},
 		SEC:              discovery.SECTickerMappingSource{Bulk: sec},
@@ -1472,6 +1492,7 @@ func (s *DiscoverySyncService) runMarketOnly(ctx context.Context, kind string, f
 	if err != nil {
 		return DiscoverySyncResult{}, err
 	}
+	ctx = discovery.WithDiscoverySyncRun(ctx, run.ID)
 	stopHeartbeat := s.heartbeatDiscoverySyncRun(run.ID)
 	defer stopHeartbeat()
 	prepareStep := s.startDiscoverySyncStep(run.ID, "prepare", "准备运行配置与缓存清理")
@@ -1565,46 +1586,7 @@ func (s *DiscoverySyncService) runMarketOnly(ctx context.Context, kind string, f
 		return result, fmt.Errorf("%w: %v", ErrDiscoveryMarketSync, err)
 	}
 	s.finishDiscoverySyncStep(marketStep.ID, "completed", marketBatch.RecordCount, nil)
-	result.Status = DiscoverySyncStatusPublished
-	s.updateDiscoverySyncRun(run.ID, "technical_history", "", marketBatch.BatchID)
-	technicalStep := s.startDiscoverySyncStep(run.ID, "technical_history", "回填候选技术指标历史（非阻断）")
-	result.TechnicalHistoryWarmup = s.autoWarmTechnicalHistory(taskCtx)
-	if result.TechnicalHistoryWarmup.ErrorMessage != "" {
-		s.finishDiscoverySyncStep(technicalStep.ID, "warning", result.TechnicalHistoryWarmup.Result.PersistedCount, errors.New(result.TechnicalHistoryWarmup.ErrorMessage))
-	} else {
-		s.finishDiscoverySyncStep(technicalStep.ID, result.TechnicalHistoryWarmup.Status, result.TechnicalHistoryWarmup.Result.PersistedCount, nil)
-	}
-	s.recordCurrentCandidateTradeSetupHistory(taskCtx)
-	s.refreshCandidateSignalOutcomes(taskCtx, run.ID, "", marketBatch.BatchID)
-	s.createInAppCandidateEarningsReleases(taskCtx)
-	s.updateDiscoverySyncRun(run.ID, "company_profiles", "", marketBatch.BatchID)
-	profileStep := s.startDiscoverySyncStep(run.ID, "company_profiles", "增量补充 Longbridge 公司资料（非阻断）")
-	profiles := s.autoRefreshLongbridgeCompanyProfiles(taskCtx)
-	if profiles.Failed > 0 {
-		s.finishDiscoverySyncStep(profileStep.ID, "warning", profiles.Fetched, errors.New(profiles.Message))
-	} else {
-		s.finishDiscoverySyncStep(profileStep.ID, "completed", profiles.Fetched, nil)
-	}
-	s.updateDiscoverySyncRun(run.ID, "analyst_ratings", "", marketBatch.BatchID)
-	analystStep := s.startDiscoverySyncStep(run.ID, "analyst_ratings", "增量同步 Longbridge 分析师共识（非阻断）")
-	analystRatings := s.autoRefreshLongbridgeAnalystRatings(taskCtx)
-	if analystRatings.Failed > 0 {
-		s.finishDiscoverySyncStep(analystStep.ID, "warning", analystRatings.Fetched, errors.New(analystRatings.Message))
-	} else {
-		s.finishDiscoverySyncStep(analystStep.ID, "completed", analystRatings.Fetched, nil)
-	}
-	summaryStep := s.startDiscoverySyncStep(run.ID, "publish_summary", "生成并归档候选日报与数据健康检查")
-	report, err := discovery.BuildAndPersistCandidateReportForBatch(taskCtx, s.db, marketBatch)
-	if err != nil {
-		s.finishDiscoverySyncStep(summaryStep.ID, "failed", 0, err)
-		s.finishDiscoverySyncRun(run.ID, DiscoverySyncRunStatusFailed, "failed", "", marketBatch.BatchID, err)
-		return result, err
-	}
-	result.Summary = report.Summary
-	result.Health = report.Health
-	s.finishDiscoverySyncStep(summaryStep.ID, "completed", result.Summary.TotalA+result.Summary.TotalB, nil)
-	s.finishDiscoverySyncRun(run.ID, DiscoverySyncStatusPublished, "completed", "", marketBatch.BatchID, nil)
-	return result, err
+	return s.finishPublishedDiscovery(taskCtx, run.ID, result, false)
 }
 
 func (s *DiscoverySyncService) hasCurrentPublishedSecurityBatch(ctx context.Context) (bool, error) {
@@ -1707,13 +1689,7 @@ func (s *DiscoverySyncService) startDiscoverySyncRun(kind string) (discovery.Dis
 	err = s.db.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
 		// A crashed process cannot release an in-memory mutex. Expire its persisted
 		// heartbeat before trying the unique partial index that acts as the lease.
-		if err := tx.Model(&discovery.DiscoverySyncRun{}).
-			Where("status = ? AND updated_at < ?", "running", cutoff).
-			Updates(map[string]any{
-				"status": DiscoverySyncRunStatusFailed, "phase": "failed",
-				"completed_at": now, "updated_at": now,
-				"error_message": "同步进程已中断或超过心跳恢复窗口；请重新运行任务",
-			}).Error; err != nil {
+		if _, err := closeInterruptedDiscoveryRuns(tx, now, &cutoff, "同步进程已中断或超过心跳恢复窗口；请重新运行任务"); err != nil {
 			return err
 		}
 		return tx.Create(&run).Error
@@ -1759,7 +1735,7 @@ func (s *DiscoverySyncService) updateDiscoverySyncRun(runID uint, phase, securit
 	if marketBatchID != "" {
 		updates["market_batch_id"] = marketBatchID
 	}
-	_ = s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncRun{}).Where("id = ?", runID).Updates(updates).Error
+	_ = s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncRun{}).Where("id = ? AND status = ?", runID, "running").Updates(updates).Error
 }
 
 func (s *DiscoverySyncService) startDiscoverySyncStep(runID uint, phase, message string) discovery.DiscoverySyncStep {
@@ -1768,6 +1744,10 @@ func (s *DiscoverySyncService) startDiscoverySyncStep(runID uint, phase, message
 		StartedAt: time.Now().UTC(),
 	}
 	if err := s.db.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
+		var active int64
+		if err := tx.Model(&discovery.DiscoverySyncRun{}).Where("id = ? AND status = ?", runID, "running").Count(&active).Error; err != nil || active == 0 {
+			return err
+		}
 		var sequence int
 		if err := tx.Model(&discovery.DiscoverySyncStep{}).
 			Select("COALESCE(MAX(sequence), 0)").
@@ -1795,7 +1775,7 @@ func (s *DiscoverySyncService) finishDiscoverySyncStep(stepID uint, status strin
 	if stepErr != nil {
 		updates["message"] = SanitizeSensitiveError(stepErr.Error())
 	}
-	if err := s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncStep{}).Where("id = ?", stepID).Updates(updates).Error; err != nil {
+	if err := s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncStep{}).Where("id = ? AND status = ?", stepID, "running").Updates(updates).Error; err != nil {
 		log.Printf("discovery sync step finish skipped: step=%d error=%v", stepID, err)
 	}
 }
@@ -1860,7 +1840,7 @@ func (s *DiscoverySyncService) securitySourceStageObserver(runID uint) func(disc
 			if progress.TotalCount > 0 {
 				totals[progress.Phase] = progress.TotalCount
 			}
-			_ = s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncStep{}).Where("id = ?", step.ID).Updates(map[string]any{
+			_ = s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncStep{}).Where("id = ? AND status = ?", step.ID, "running").Updates(map[string]any{
 				"message": progress.Message, "record_count": counts[progress.Phase], "total_count": totals[progress.Phase], "updated_at": time.Now().UTC(),
 			}).Error
 		}
@@ -1922,7 +1902,20 @@ func (s *DiscoverySyncService) finishDiscoverySyncRun(runID uint, status, phase,
 	if runErr != nil {
 		updates["error_message"] = SanitizeSensitiveError(runErr.Error())
 	}
-	_ = s.db.WithContext(context.Background()).Model(&discovery.DiscoverySyncRun{}).Where("id = ?", runID).Updates(updates).Error
+	if err := s.db.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&discovery.DiscoverySyncRun{}).
+			Where("id = ? AND status = ?", runID, "running").Updates(updates)
+		if result.Error != nil || result.RowsAffected == 0 || status != DiscoverySyncRunStatusFailed {
+			return result.Error
+		}
+		steps := map[string]any{"status": "failed", "completed_at": now, "updated_at": now}
+		if runErr != nil {
+			steps["message"] = updates["error_message"]
+		}
+		return tx.Model(&discovery.DiscoverySyncStep{}).Where("run_id = ? AND status = ?", runID, "running").Updates(steps).Error
+	}); err != nil {
+		log.Printf("discovery sync run finish failed: run=%d error=%v", runID, err)
+	}
 }
 
 // BackfillTechnicalHistory warms local daily-price history for the current A/B
@@ -2568,11 +2561,21 @@ func newDiscoveryDownloader(cfg config.DiscoveryConfig, timeout time.Duration) *
 		idleTimeout = 90 * time.Second
 	}
 	return &discovery.Downloader{
-		Client:          &http.Client{Timeout: timeout},
+		Client:          &http.Client{Timeout: timeout, Transport: sec.EDGARTransport()},
 		CacheDir:        cfg.CacheDir,
 		MaxBytes:        8 << 30,
 		UserAgent:       cfg.UserAgent,
 		ReadIdleTimeout: idleTimeout,
+	}
+}
+
+func discoverySECBulkZIPLimits() discovery.ZIPParseLimits {
+	// SEC submissions.zip has passed one million entries. Allow for further
+	// growth while bounding archive size and decoded entry size independently.
+	return discovery.ZIPParseLimits{
+		MaxEntries:    2_000_000,
+		MaxEntryBytes: 512 << 20,
+		MaxTotalBytes: 64 << 30,
 	}
 }
 
@@ -2657,14 +2660,14 @@ func (s *DiscoverySyncService) buildRunnerWithPolicyBinding(forceLivePriceFetch 
 		timeout = 60 * time.Minute
 	}
 	downloader := newDiscoveryDownloader(cfg, timeout)
-	limits := discovery.ZIPParseLimits{MaxEntries: 1_000_000, MaxEntryBytes: 512 << 20, MaxTotalBytes: 64 << 30}
 	secBulk := discovery.SECBulkSource{
 		Downloader:      downloader,
 		TickerURL:       cfg.SECTickerExchangeURL,
 		SubmissionsURL:  cfg.SECSubmissionsURL,
 		CompanyFactsURL: cfg.SECCompanyFactsURL,
-		Limits:          limits,
+		Limits:          discoverySECBulkZIPLimits(),
 		CacheTTL:        discoveryCacheTTL(cfg),
+		QualityDB:       s.db,
 	}
 	nasdaq := discovery.NasdaqDirectorySource{
 		Downloader: downloader,
@@ -2687,9 +2690,10 @@ func (s *DiscoverySyncService) buildRunnerWithPolicyBinding(forceLivePriceFetch 
 		Shares:     secBulk,
 		Financials: secBulk,
 		Insiders: &discovery.SECForm4InsiderSource{
-			Metadata:     secBulk,
-			Downloader:   downloader,
-			LookbackDays: policyBinding.Policy.InsiderLookbackDays,
+			Metadata:      secBulk,
+			Downloader:    downloader,
+			LookbackDays:  policyBinding.Policy.InsiderLookbackDays,
+			IssuerWorkers: 8,
 		},
 		Events:                      discovery.SECSubmissionsCapitalEventSource{Metadata: secBulk},
 		Calendar:                    calendar,

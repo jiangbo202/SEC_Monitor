@@ -3,7 +3,6 @@ package discovery
 import (
 	"context"
 	"sort"
-	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -187,8 +186,4 @@ func trailingTwelveMonths(facts []FinancialFactSnapshot, metric string) (float64
 		total += point.NetIncomeUSD
 	}
 	return total, last[len(last)-1].PeriodEnd, true
-}
-
-func candidateValuationReasonLabel(reason string) string {
-	return strings.ReplaceAll(reason, "_", " ")
 }
